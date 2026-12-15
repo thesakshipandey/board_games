@@ -611,13 +611,14 @@ function refreshRanks() {
   const all = Utilities.parseCsv(csv).slice(1);
   const count = sb_('GET', 'bgg_ranked?select=bgg_id&limit=1');
   if (!count.length || new Date().getDay() === 0) {
-    const ranked = all.filter(r => +r[0]).map(r => ({ bgg_id: +r[0], name: r[1], year: +r[2] || null, rank: +r[3] || null,
+    const seen = {};   // the ranks file can list a game twice
+    const ranked = all.filter(r => +r[0] && !seen[r[0]] && (seen[r[0]] = 1)).map(r => ({ bgg_id: +r[0], name: r[1], year: +r[2] || null, rank: +r[3] || null,
       rating: +(+r[4]).toFixed(2) || null, voters: +r[6] || null, thumb: r[8] || null }));
     for (let i = 0; i < ranked.length; i += 1000) sb_('POST', 'bgg_ranked?on_conflict=bgg_id', ranked.slice(i, i + 1000), 'resolution=merge-duplicates,return=minimal');
   }
   const have = {};
   sbAll_('bgg?select=bgg_id').forEach(b => have[b.bgg_id] = 1);
-  const rows = all.filter(r => have[r[0]])
+  const rows = all.filter(r => have[r[0]] && (have[r[0]] = 0) === 0)
     .map(r => ({ bgg_id: +r[0], rank: +r[3] || null, rating: +(+r[4]).toFixed(2) || null }));
   for (let i = 0; i < rows.length; i += 500) sb_('POST', 'bgg?on_conflict=bgg_id', rows.slice(i, i + 500), 'resolution=merge-duplicates,return=minimal');
   return rows.length;
