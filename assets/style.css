@@ -292,7 +292,9 @@ table.data td.num, table.data th.num { text-align: right; font-variant-numeric: 
 table.data .small { font-size: 12px; white-space: normal; }
 table.data td.thumb { width: 56px; padding: 6px 4px 6px 10px; }
 table.data td.thumb img, table.data td.thumb .ph { width: 46px; height: 46px; object-fit: contain; border-radius: 8px; font-size: 14px; }
-table.data td.actions { display: flex; gap: 6px; justify-content: flex-end; align-items: center; }
+table.data td.actions { white-space: nowrap; text-align: right; vertical-align: middle; }
+table.data td.actions > * { vertical-align: middle; }
+table.data td.actions > * + * { margin-left: 6px; }
 table.compact td, table.compact th { padding: 8px 12px; }
 table.compact td { font-size: 13px; }
 tr.clickable { cursor: pointer; }
