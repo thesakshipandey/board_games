@@ -3,10 +3,13 @@
  * ------------------------------------------------
  * The website now reads and writes a Supabase database directly. This script is the part
  * that has to run on a server:
- *   - nightly: BGG data (with the app token), BGFinder prices, BGG ranks, counterfeit prices
- *   - nightly: mirrors the database back into the Google Sheet (so SUMMARY / BUY LIST keep working)
+ *   - every 15 minutes: India prices from BGFinder (every listing; changes are recorded and pushed to open pages)
+ *   - every 6 hours: prices abroad from the BoardGamePrices.co.uk API (by BGG id, in rupees)
+ *   - nightly: BGG data (with the app token), BGG ranks, card sleeves, counterfeit prices,
+ *              and a copy of the database back into the Google Sheet (so SUMMARY / BUY LIST keep working)
  *   - welcome email: Supabase calls this after someone signs up; it is sent from your Gmail
  *   - owner tools: BoardGameGeek search for the "Add a game" page (the BGG token stays here)
+ *   - members: add any BoardGameGeek game, import a BGG collection
  *
  * Deploy:  Deploy > Manage deployments > Edit > New version   (Execute as: Me, Who has access: Anyone)
  * Script properties (Project Settings > Script properties):
@@ -14,7 +17,7 @@
  *   SUPABASE_URL          https://<project-ref>.supabase.co
  *   SUPABASE_SERVICE_KEY  service_role / secret key (server only: never on the website)
  *   WELCOME_SECRET        same value as private.settings.welcome_secret in the database
- * Then run setup() once from the editor (it schedules the nightly job).
+ * Then run setup() once from the editor (it schedules all the jobs).
  */
 
 const SHEET_ID = '1bVzKKQcmN8jfEko9kLpyU68IGIFu5IYuD-vKCl3TtDc';
@@ -30,6 +33,8 @@ const RANKS_REPO = 'https://raw.githubusercontent.com/beefsack/bgg-ranking-histo
 const BGG_PAUSE_MS = 5000;   // BGG: ~5 s between requests
 const BGG_BATCH = 20;        // BGG: max ids per /thing request
 const BGG_STALE_DAYS = 30;
+const BGP_API = 'https://boardgameprices.co.uk/api/info';   // free API: cache >= 1 hour, link back
+const SLEEVES_CSV = 'https://docs.google.com/spreadsheets/d/1MwKXjsd_1AIa19CmDF-QYiZlz2W5xYGmYWIC_MBoq28/export?format=csv';
 
 /* ------------------------------------------------------------------ HTTP */
 
@@ -46,8 +51,11 @@ function doPost(e) {
       case 'welcome': out = welcome_(body); break;
       case 'bggSearch': admin_(body.token); out = bggSearch_(String(body.q || '')); break;
       case 'bggDetails': admin_(body.token); out = bggDetails_(String(body.id || '')); break;
-      case 'refresh': admin_(body.token); refreshBgfinder(); fillBgg(); out = { ok: true }; break;
+      case 'refresh': admin_(body.token); out = { india: refreshBgfinder(true) }; fillBgg(); break;
+      case 'abroad': admin_(body.token); out = { abroad: refreshAbroad(true) }; break;
       case 'mirror': admin_(body.token); out = { rows: mirrorSheet() }; break;
+      case 'addFromBgg': out = addFromBgg_(member_(body.token), String(body.id || '')); break;
+      case 'bggImport': out = bggImport_(member_(body.token), String(body.username || '')); break;
       default: throw new Error('Unknown action');
     }
     return json_({ ok: true, data: out });
@@ -107,6 +115,23 @@ function admin_(token) {
   const p = sb_('GET', 'profiles?select=is_admin&id=eq.' + user.id);
   if (!p.length || !p[0].is_admin) throw new Error('Only the owner can do this');
   return user;
+}
+
+/** Any signed-in member (rate limited per action by the caller). */
+function member_(token) {
+  if (!token) throw new Error('Sign in first');
+  const key = prop_('SUPABASE_SERVICE_KEY');
+  const r = UrlFetchApp.fetch(prop_('SUPABASE_URL') + '/auth/v1/user', {
+    headers: { apikey: key, Authorization: 'Bearer ' + token }, muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) throw new Error('Session expired, please sign in again');
+  return JSON.parse(r.getContentText());
+}
+
+function limit_(key, max, seconds) {
+  const c = CacheService.getScriptCache();
+  const n = +(c.get(key) || 0);
+  if (n >= max) throw new Error('Please wait a few minutes and try again');
+  c.put(key, String(n + 1), seconds);
 }
 
 /* ------------------------------------------------------------------ welcome email */
@@ -288,21 +313,268 @@ function suggest_(d, cheapest) {
 
 /* ------------------------------------------------------------------ nightly jobs */
 
-/** All Indian store listings from BGFinder -> offers. */
-function refreshBgfinder() {
+/**
+ * Every Indian store listing from BGFinder -> offers (every 15 minutes).
+ * The database records each change (new listing, price, stock, gone) and bumps site_meta, which
+ * open pages listen to. Games BGFinder lists that are not in the catalogue yet are added (origin 'india').
+ */
+function refreshBgfinder(force) {
   const html = UrlFetchApp.fetch(BGF_URL, { muteHttpExceptions: true, headers: { 'User-Agent': 'Mozilla/5.0 board-game-shelf' } }).getContentText();
   const a = html.indexOf('id="products-data">');
   if (a < 0) throw new Error('BGFinder page layout changed');
   const start = a + 'id="products-data">'.length;
-  const data = JSON.parse(html.slice(start, html.indexOf('</script>', start)));
-  const now = new Date().toISOString();
-  const rows = data.filter(x => String(x.bggId || '').trim() && !x.Ignore).map(x => ({
+  const raw = html.slice(start, html.indexOf('</script>', start));
+  const hash = Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, raw));
+  if (!force && hash === props_().getProperty('BGF_HASH')) {
+    sb_('PATCH', 'site_meta?id=eq.1', { prices_checked: new Date().toISOString() });
+    return { unchanged: true };
+  }
+  const data = JSON.parse(raw).filter(x => String(x.bggId || '').trim() && !x.Ignore);
+  const rows = data.map(x => ({
     bgg_id: parseInt(x.bggId, 10), bgf_name: x.NamePrimary || null, store: x.store || null, listing: x.name || null,
-    price: Math.round(parseFloat(x.priceValue)) || null, status: x.status || null, url: x.url || null, updated_at: now }));
-  if (rows.length < 100) throw new Error('BGFinder returned only ' + rows.length + ' listings; keeping the old ones');
-  sb_('DELETE', 'offers?id=gt.0');
-  sbInsert_('offers', rows);
-  return rows.length;
+    price: Math.round(parseFloat(x.priceValue)) || null, status: x.status || null, url: x.url || null }));
+  const res = sb_('POST', 'rpc/ingest_offers', { p_rows: rows });
+  let added = 0;
+  try { added = addIndiaGames_(data); } catch (e) { Logger.log('addIndiaGames failed: ' + e.message); }
+  if (added) sb_('PATCH', 'site_meta?id=eq.1', { catalog_changed: new Date().toISOString() });
+  props_().setProperty('BGF_HASH', hash);
+  res.newGames = added;
+  return res;
+}
+
+/** Games sold in India that are not in the catalogue yet: added with BGFinder's own BGG data. */
+function addIndiaGames_(data) {
+  const have = {}, names = {};
+  sbAll_('games?select=bgg_id,name').forEach(g => { if (g.bgg_id) have[g.bgg_id] = 1; names[String(g.name).toLowerCase()] = 1; });
+  const byId = {};
+  data.forEach(x => { const id = parseInt(x.bggId, 10); if (id && !have[id] && x.NamePrimary && !byId[id]) byId[id] = x; });
+  const games = [], bggRows = [];
+  Object.keys(byId).forEach(id => {
+    const x = byId[id];
+    const d = { minP: +x.playersMin || null, maxP: +x.playersMax || null, mechanics: x.mechanicsList || [], categories: x.categoriesList || [] };
+    const s = suggest_(d, null);
+    const name = uniqueName_(decode_(x.NamePrimary), +x.yearPublishedValue || null, names);
+    if (!name) return;
+    games.push({ name: name, category: s.category, also_in: s.alsoIn ? [s.alsoIn] : [], origin: 'india',
+      min_players: d.minP, max_players: d.maxP, min_time: +x.playtimeMin || null, max_time: +x.playtimeMax || null,
+      age: +x.minAgeValue || null, weight: x.bggWeight ? +(+x.bggWeight).toFixed(2) : null, genre: s.genre,
+      tags: s.tags ? s.tags.split(', ') : [], bgg_id: +id });
+    bggRows.push(bgfBgg_(x, +id));
+  });
+  if (bggRows.length) sbInsert_('bgg?on_conflict=bgg_id', bggRows, 'resolution=ignore-duplicates,return=minimal');
+  if (games.length) sbInsert_('games', games);
+  return games.length;
+}
+
+function bgfBgg_(x, id) {
+  let best = null;
+  try {
+    let top = 0;
+    (JSON.parse(x.Polls || '{}').SuggestedPlayers || []).forEach(p => { if (+p.Best > top) { top = +p.Best; best = String(p.NumPlayers); } });
+  } catch (e) {}
+  return { bgg_id: id, name: decode_(x.NamePrimary), year: +x.yearPublishedValue || null, image: x.Image || null, thumb: x.Thumbnail || null,
+    rating: x.bggRating ? +(+x.bggRating).toFixed(2) : null, rank: +x.bggRank || null, weight: x.bggWeight ? +(+x.bggWeight).toFixed(2) : null,
+    best_players: best, mechanics: x.mechanicsList || [], categories: x.categoriesList || [], designers: x.designersList || [],
+    description: x.Description ? decode_(x.Description) : null, source: 'bgfinder', updated_at: new Date().toISOString() };
+}
+
+/** A catalogue name that is not taken yet: "Name", else "Name (2021)", else null. Marks it as taken. */
+function uniqueName_(name, year, taken) {
+  name = String(name || '').trim();
+  if (!name) return null;
+  let n = name;
+  if (taken[n.toLowerCase()]) n = year ? name + ' (' + year + ')' : '';
+  if (!n || taken[n.toLowerCase()]) return null;
+  taken[n.toLowerCase()] = 1;
+  return n;
+}
+
+/* ------------------------------------------------------------------ prices abroad */
+
+/**
+ * Cheapest English edition per country from BoardGamePrices.co.uk (their API: by BGG id, any currency,
+ * cache for at least an hour, link back). Europe/UK with delivery to the UK, America with delivery to the US.
+ * Works through the catalogue in slices so one run stays well under the time limit; the next run continues.
+ */
+function refreshAbroad(all) {
+  const games = sbAll_('games?select=bgg_id&bgg_id=not.is.null&order=bgg_id');
+  const ids = [...new Set(games.map(g => g.bgg_id))];
+  const p = props_();
+  let at = all ? 0 : +(p.getProperty('ABROAD_AT') || 0);
+  if (at >= ids.length) at = 0;
+  const started = Date.now();
+  let done = 0;
+  while (at < ids.length && Date.now() - started < 270000) {
+    const chunk = ids.slice(at, at + 20);
+    const rows = {};
+    [['GB', c => c !== 'US' && c !== 'CA'], ['US', c => c === 'US' || c === 'CA']].forEach(([dest, keep]) => {
+      const url = BGP_API + '?eid=' + chunk.join(',') + '&currency=INR&destination=' + dest + '&sort=CHEAP2&sitename=' + encodeURIComponent(SITE);
+      const r = UrlFetchApp.fetch(url, { muteHttpExceptions: true, headers: { 'User-Agent': 'TheGameShelf/1.0 (+' + SITE + ')' } });
+      if (r.getResponseCode() !== 200) return;
+      (JSON.parse(r.getContentText()).items || []).forEach(it => {
+        const lang = (it.versions && it.versions.lang) || [];
+        if (lang.length && lang.indexOf('GB') < 0 && lang.indexOf('US') < 0) return;   // English editions only
+        const id = +it.external_id;
+        if (!id) return;
+        (it.prices || []).forEach(o => {
+          const c = String(o.country || '').toUpperCase();
+          if (!c || !keep(c) || !(+o.product > 0)) return;
+          const k = id + '|' + c, inStock = o.stock === 'Y' || o.stock === 'P';
+          const cur = rows[k];
+          const better = !cur || (inStock && !cur._in) || (inStock === cur._in && +o.product < cur.price);
+          if (!cur) rows[k] = { bgg_id: id, country: c, offers: 0 };
+          rows[k].offers++;
+          if (better) Object.assign(rows[k], { price: Math.round(+o.product), shipping: Math.round(+o.shipping || 0), stock: o.stock || '?', link: it.url, _in: inStock });
+        });
+      });
+      Utilities.sleep(1500);
+    });
+    const out = Object.keys(rows).map(k => { const r = rows[k]; delete r._in; r.updated_at = new Date().toISOString(); return r; });
+    sb_('DELETE', 'abroad?bgg_id=in.(' + chunk.join(',') + ')');
+    if (out.length) sbInsert_('abroad', out);
+    at += chunk.length; done += chunk.length;
+  }
+  p.setProperty('ABROAD_AT', String(at));
+  sb_('PATCH', 'site_meta?id=eq.1', { abroad_updated: new Date().toISOString() });
+  return { checked: done, at: at, of: ids.length };
+}
+
+/* ------------------------------------------------------------------ card sleeves */
+
+/** Sleeve Kings' public sleeve list (11,000+ games) matched on the catalogue and BGG names. Weekly. */
+function refreshSleeves() {
+  const csv = Utilities.parseCsv(UrlFetchApp.fetch(SLEEVES_CSV, { muteHttpExceptions: true }).getContentText());
+  const sheet = {};
+  csv.slice(2).forEach(r => {
+    if (!r[0] || !(+r[1] > 0) || !(+r[2] > 0)) return;
+    sleeveKeys_(r[0]).forEach(k => { (sheet[k] = sheet[k] || []).push(r); });
+  });
+  const bggNames = {};
+  sbAll_('bgg?select=bgg_id,name').forEach(b => bggNames[b.bgg_id] = b.name);
+  const out = [];
+  sbAll_('games?select=id,name,bgg_id').forEach(g => {
+    let hit = null;
+    [g.name, bggNames[g.bgg_id]].some(n => n && sleeveKeys_(n).some(k => (hit = sheet[k]) ? true : false));
+    if (!hit) return;
+    const seen = {};
+    hit.forEach(r => {
+      const k = r[1] + 'x' + r[2] + 'x' + r[3];
+      if (seen[k]) return; seen[k] = 1;
+      out.push({ game_id: g.id, cards: +r[1], width: +r[2], height: +r[3], label: /don.t have/i.test(r[4]) ? null : String(r[4] || '').replace(/\s*\(Like .*?\)/, '').replace(/\s*-?\s*\b\d{4}\b.*$/, '').replace(/"/g, '').trim() || null, source: 'sleevekings' });
+    });
+  });
+  if (out.length < 50) throw new Error('Sleeve list matched only ' + out.length + ' rows; keeping the old ones');
+  sb_('DELETE', 'sleeves?source=eq.sleevekings');
+  sbInsert_('sleeves', out);
+  sb_('PATCH', 'site_meta?id=eq.1', { sleeves_updated: new Date().toISOString() });
+  return out.length;
+}
+
+function sleeveKeys_(name) {
+  const out = [];
+  const add = (k) => { k = k.trim(); if (k && out.indexOf(k) < 0) out.push(k); };
+  const n = normT_(name), m = normT_(String(name).replace(/\(.*?\)/g, ''));
+  [n, m].forEach(k => {
+    add(k); add(k.replace(/^the /, ''));
+    add(k.replace(/ (second|2nd|third|3rd|revised|new|anniversary|big box|deluxe) edition$/, ''));
+    add(k.replace(/ (19|20)\d\d$/, ''));
+  });
+  return out;
+}
+
+/* ------------------------------------------------------------------ members: any BGG game, collection import */
+
+/** Adds a BoardGameGeek game to the catalogue (any member), with full BGG details. */
+function addFromBgg_(user, id) {
+  if (!/^\d+$/.test(id)) throw new Error('Bad BGG id');
+  const existing = sb_('GET', 'games?select=id,name&bgg_id=eq.' + id + '&order=id&limit=1');
+  if (existing.length) return existing[0];
+  limit_('add_' + user.id, 40, 3600);
+  const d = bggThings_([id])[id];
+  if (!d) throw new Error('BoardGameGeek has no game #' + id);
+  const taken = {};
+  sbAll_('games?select=name').forEach(g => taken[String(g.name).toLowerCase()] = 1);
+  const name = uniqueName_(d.name, d.year, taken);
+  if (!name) throw new Error(d.name + ' is already in the catalogue');
+  sb_('POST', 'bgg?on_conflict=bgg_id', [bggRow_(d)], 'resolution=merge-duplicates,return=minimal');
+  const s = suggest_(d, null);
+  const g = sb_('POST', 'games', { name: name, category: s.category, also_in: s.alsoIn ? [s.alsoIn] : [], origin: 'bgg',
+    min_players: d.minP, max_players: d.maxP, min_time: d.minT, max_time: d.maxT, age: d.age, weight: d.weight,
+    genre: s.genre, tags: s.tags ? s.tags.split(', ') : [], bgg_id: +id }, 'return=representation')[0];
+  sb_('PATCH', 'site_meta?id=eq.1', { catalog_changed: new Date().toISOString() });
+  return { id: g.id, name: g.name };
+}
+
+/**
+ * Imports a member's BoardGameGeek collection: owned -> Owned, pre-ordered -> On the way, wishlist -> Wishlist
+ * (BGG priority 1-2 Really want, 3 Normal, 4 Maybe), plus their BGG rating and play count.
+ * Never overwrites what they already set here; plays take the higher number.
+ */
+function bggImport_(user, username) {
+  username = username.trim();
+  if (!/^[\w .-]{2,40}$/.test(username)) throw new Error('Type your BoardGameGeek username');
+  limit_('imp_' + user.id, 3, 600);
+  let root = null;
+  const token = prop_('BGG_TOKEN');
+  for (let i = 0; i < 10 && !root; i++) {
+    const r = UrlFetchApp.fetch('https://boardgamegeek.com/xmlapi2/collection?username=' + encodeURIComponent(username) +
+      '&subtype=boardgame&excludesubtype=boardgameexpansion&stats=1', { headers: { Authorization: 'Bearer ' + token }, muteHttpExceptions: true });
+    const code = r.getResponseCode();
+    if (code === 200) root = XmlService.parse(r.getContentText()).getRootElement();
+    else if (code === 202 || code === 429 || code >= 500) Utilities.sleep(BGG_PAUSE_MS);
+    else throw new Error('BoardGameGeek said HTTP ' + code);
+  }
+  if (!root) throw new Error('BoardGameGeek is still preparing your collection. Try again in a minute.');
+  if (root.getName() === 'errors') throw new Error('BoardGameGeek: ' + root.getChildren('error').map(e => e.getChildText('message')).join(' '));
+  const items = root.getChildren('item').map(it => {
+    const st = it.getChild('status'), stats = it.getChild('stats');
+    const att = (el, n) => el && el.getAttribute(n) ? el.getAttribute(n).getValue() : '';
+    const rt = stats && stats.getChild('rating') ? att(stats.getChild('rating'), 'value') : '';
+    return { id: +att(it, 'objectid'), name: decode_(it.getChildText('name') || ''), year: +it.getChildText('yearpublished') || null,
+      image: it.getChildText('image') || null, thumb: it.getChildText('thumbnail') || null,
+      minP: +att(stats, 'minplayers') || null, maxP: +att(stats, 'maxplayers') || null,
+      minT: +att(stats, 'minplaytime') || null, maxT: +att(stats, 'maxplaytime') || null,
+      own: att(st, 'own') === '1', pre: att(st, 'preordered') === '1', wish: att(st, 'wishlist') === '1',
+      want: att(st, 'want') === '1' || att(st, 'wanttobuy') === '1', prio: +att(st, 'wishlistpriority') || 0,
+      rating: /^\d/.test(rt) ? Math.round(+rt * 10) / 10 : null, plays: +it.getChildText('numplays') || 0 };
+  }).filter(x => x.id && (x.own || x.pre || x.wish || x.want || x.rating != null || x.plays));
+  if (!items.length) return { imported: 0, added: 0, note: 'Nothing to import: the collection is empty or private.' };
+
+  // games not in the catalogue yet
+  const byBgg = {}, taken = {};
+  sbAll_('games?select=id,name,bgg_id').forEach(g => { if (g.bgg_id && !byBgg[g.bgg_id]) byBgg[g.bgg_id] = g.id; taken[String(g.name).toLowerCase()] = 1; });
+  const fresh = items.filter(x => !byBgg[x.id]);
+  if (fresh.length) {
+    sbInsert_('bgg?on_conflict=bgg_id', fresh.map(x => ({ bgg_id: x.id, name: x.name, year: x.year, image: x.image, thumb: x.thumb,
+      source: 'collection', updated_at: new Date(0).toISOString() })), 'resolution=ignore-duplicates,return=minimal');
+    const rows = [];
+    fresh.forEach(x => {
+      const name = uniqueName_(x.name, x.year, taken);
+      if (name) rows.push({ name: name, category: x.maxP === 2 && x.minP <= 2 ? 'Duels' : 'Boards', origin: 'bgg', bgg_id: x.id,
+        min_players: x.minP, max_players: x.maxP, min_time: x.minT, max_time: x.maxT });
+    });
+    for (let i = 0; i < rows.length; i += 200) {
+      sb_('POST', 'games', rows.slice(i, i + 200), 'return=representation').forEach(g => byBgg[g.bgg_id] = g.id);
+    }
+    sb_('PATCH', 'site_meta?id=eq.1', { catalog_changed: new Date().toISOString() });
+  }
+
+  const mine = {};
+  sbAll_('user_games?select=game_id,status,interest,rating,plays&user_id=eq.' + user.id).forEach(u => mine[u.game_id] = u);
+  const prioOf = (p) => p && p <= 2 ? 'Really want' : p === 3 ? 'Normal' : p === 4 ? 'Maybe' : null;
+  const out = [];
+  items.forEach(x => {
+    const gid = byBgg[x.id];
+    if (!gid || (x.wish && x.prio === 5 && !x.own)) return;
+    const cur = mine[gid] || {};
+    const status = cur.status || (x.own ? 'Owned' : x.pre ? 'On the way' : (x.wish || x.want) ? 'Wishlist' : null);
+    const interest = cur.interest || (status === 'Wishlist' ? (x.wish ? prioOf(x.prio) : 'Normal') : null);
+    out.push({ user_id: user.id, game_id: gid, status: status, interest: cur.status && cur.status !== 'Wishlist' ? cur.interest || null : interest,
+      rating: cur.rating != null ? cur.rating : x.rating, plays: Math.max(cur.plays || 0, x.plays || 0) });
+  });
+  for (let i = 0; i < out.length; i += 500) sb_('POST', 'user_games?on_conflict=user_id,game_id', out.slice(i, i + 500), 'resolution=merge-duplicates,return=minimal');
+  return { imported: out.length, added: fresh.length,
+    owned: items.filter(x => x.own).length, wishlist: items.filter(x => x.wish || x.want).length };
 }
 
 /** BGG data for games that have none, only partial data, or data older than 30 days (20 per request, 5 s apart). */
@@ -312,7 +584,7 @@ function fillBgg() {
   sbAll_('games?select=bgg_id&bgg_id=not.is.null').forEach(g => ids[g.bgg_id] = 1);
   const fresh = {};
   const cutoff = Date.now() - BGG_STALE_DAYS * 86400000;
-  sbAll_('bgg?select=bgg_id,source,updated_at').forEach(b => { if (b.source === 'bgg' && Date.parse(b.updated_at) > cutoff) fresh[b.bgg_id] = 1; });
+  sbAll_('bgg?select=bgg_id,source,updated_at').forEach(b => { if ((b.source === 'bgg' || b.source === 'bgfinder') && Date.parse(b.updated_at) > cutoff) fresh[b.bgg_id] = 1; });
   const need = Object.keys(ids).filter(id => !fresh[id]).slice(0, 400);
   const started = Date.now();
   let done = 0;
@@ -336,9 +608,16 @@ function refreshRanks() {
     if (r.getResponseCode() === 200) csv = r.getContentText();
   }
   if (!csv) return 0;
+  const all = Utilities.parseCsv(csv).slice(1);
+  const count = sb_('GET', 'bgg_ranked?select=bgg_id&limit=1');
+  if (!count.length || new Date().getDay() === 0) {
+    const ranked = all.filter(r => +r[0]).map(r => ({ bgg_id: +r[0], name: r[1], year: +r[2] || null, rank: +r[3] || null,
+      rating: +(+r[4]).toFixed(2) || null, voters: +r[6] || null, thumb: r[8] || null }));
+    for (let i = 0; i < ranked.length; i += 1000) sb_('POST', 'bgg_ranked?on_conflict=bgg_id', ranked.slice(i, i + 1000), 'resolution=merge-duplicates,return=minimal');
+  }
   const have = {};
   sbAll_('bgg?select=bgg_id').forEach(b => have[b.bgg_id] = 1);
-  const rows = Utilities.parseCsv(csv).slice(1).filter(r => have[r[0]])
+  const rows = all.filter(r => have[r[0]])
     .map(r => ({ bgg_id: +r[0], rank: +r[3] || null, rating: +(+r[4]).toFixed(2) || null }));
   for (let i = 0; i < rows.length; i += 500) sb_('POST', 'bgg?on_conflict=bgg_id', rows.slice(i, i + 500), 'resolution=merge-duplicates,return=minimal');
   return rows.length;
@@ -420,9 +699,16 @@ function norm_(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, 
  */
 function mirrorSheet() {
   const owner = sb_('GET', 'profiles?select=id&is_admin=eq.true&order=created_at.asc&limit=1')[0];
-  const games = sbAll_('games?select=id,name,category,also_in,min_players,max_players,min_time,max_time,age,weight,genre,tags,list_price,buy_link,bgg_id&order=id');
   const mine = {};
   if (owner) sbAll_('user_games?select=*&user_id=eq.' + owner.id).forEach(u => mine[u.game_id] = u);
+  // The sheet keeps the owner's own list (plus anything they track); BGFinder / BGG additions stay in the database.
+  const games = sbAll_('games?select=id,name,category,also_in,min_players,max_players,min_time,max_time,age,weight,genre,tags,buy_link,bgg_id,origin&order=id')
+    .filter(g => g.origin === 'list' || mine[g.id]);
+  const best = {};   // cheapest in-stock India price per BGG id (the sheet's price column)
+  sbAll_('offers?select=bgg_id,price,status&price=not.is.null').forEach(o => {
+    if (!/in stock/i.test(o.status || '')) return;
+    if (!best[o.bgg_id] || o.price < best[o.bgg_id]) best[o.bgg_id] = o.price;
+  });
   const ss = SpreadsheetApp.openById(SHEET_ID);
   let written = 0;
   Object.keys(CAT_TABS).forEach(tab => {
@@ -441,7 +727,7 @@ function mirrorSheet() {
       const set = (col, v) => { r[col - 1] = v == null ? '' : v; };
       set(COL.GAME, g.name); set(COL.MINP, g.min_players); set(COL.MAXP, g.max_players); set(COL.MINT, g.min_time);
       set(COL.MAXT, g.max_time); set(COL.AGE, g.age); set(COL.WEIGHT, g.weight); set(COL.GENRE, g.genre);
-      set(COL.TAGS, (g.tags || []).join(', ')); set(COL.STATUS, u.status || 'Wishlist'); set(COL.PRICE, g.list_price);
+      set(COL.TAGS, (g.tags || []).join(', ')); set(COL.STATUS, u.status || 'Wishlist'); set(COL.PRICE, g.bgg_id && best[g.bgg_id] || '');
       set(COL.LINK, g.buy_link); set(COL.BGG, g.bgg_id ? 'https://boardgamegeek.com/boardgame/' + g.bgg_id : '');
       set(COL.INTEREST, u.interest); set(COL.SINCE, u.interest_since ? new Date(u.interest_since) : '');
       set(COL.ALSO, (g.also_in || []).join(', '));
@@ -477,8 +763,19 @@ function mirrorSheet() {
 
 /* ------------------------------------------------------------------ schedule */
 
+/** Every 15 minutes: India prices. */
+function live() {
+  try { Logger.log(JSON.stringify(refreshBgfinder())); } catch (e) { Logger.log('refreshBgfinder failed: ' + e.message); }
+}
+
+/** Every 6 hours: prices abroad (continues where the last run stopped). */
+function abroad() {
+  try { Logger.log(JSON.stringify(refreshAbroad())); } catch (e) { Logger.log('refreshAbroad failed: ' + e.message); }
+}
+
 function nightly() {
-  const steps = [refreshBgfinder, fillBgg, refreshRanks, fillGameFields, refreshCounterfeit, mirrorSheet];
+  const weekly = new Date().getDay() === 0 ? [refreshSleeves] : [];
+  const steps = [fillBgg, refreshRanks, fillGameFields].concat(weekly, [refreshCounterfeit, mirrorSheet]);
   steps.forEach(fn => { try { Logger.log(fn.name + ': ' + fn()); } catch (e) { Logger.log(fn.name + ' failed: ' + e.message); } });
 }
 
@@ -488,6 +785,17 @@ function setup() {
   sb_('GET', 'games?select=id&limit=1');   // proves the database connection works
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('nightly').timeBased().everyDays(1).atHour(4).create();
+  ScriptApp.newTrigger('live').timeBased().everyMinutes(15).create();
+  ScriptApp.newTrigger('abroad').timeBased().everyHours(6).create();
   GmailApp.getAliases();                    // asks for Gmail permission now, not during the first sign-up
-  Logger.log('Ready. Nightly job scheduled for 4 am.');
+  // First fill, so the new sections are not empty until tonight.
+  [() => refreshBgfinder(true), refreshSleeves].forEach(fn => { try { Logger.log(JSON.stringify(fn())); } catch (e) { Logger.log(e.message); } });
+  Logger.log('Ready. India prices every 15 minutes, prices abroad every 6 hours, everything else nightly at 4 am.');
+  Logger.log('Next: run firstFill() once (it loads the full BGG ranked list and the first prices abroad).');
+}
+
+/** Run once after setup(): the full ranked BGG list and a first pass of prices abroad. */
+function firstFill() {
+  Logger.log('ranks: ' + refreshRanks());
+  Logger.log('abroad: ' + JSON.stringify(refreshAbroad()));
 }

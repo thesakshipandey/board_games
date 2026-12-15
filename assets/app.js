@@ -11,6 +11,19 @@
   const sum = (a) => a.reduce((s, x) => s + (+x || 0), 0);
   const avg = (a) => a.length ? sum(a) / a.length : 0;
   const fmtDate = (d) => d ? new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+  const ago = (d) => {
+    const s = (Date.now() - Date.parse(d)) / 1000;
+    if (!(s >= 0)) return '';
+    if (s < 90) return 'just now';
+    if (s < 3600) return Math.round(s / 60) + ' min ago';
+    if (s < 86400) return Math.round(s / 3600) + ' h ago';
+    if (s < 86400 * 14) return Math.round(s / 86400) + ' d ago';
+    return fmtDate(d);
+  };
+  const COUNTRY = { GB: ['🇬🇧', 'UK'], US: ['🇺🇸', 'USA'], CA: ['🇨🇦', 'Canada'], DE: ['🇩🇪', 'Germany'], FR: ['🇫🇷', 'France'], NL: ['🇳🇱', 'Netherlands'],
+    BE: ['🇧🇪', 'Belgium'], ES: ['🇪🇸', 'Spain'], IT: ['🇮🇹', 'Italy'], IE: ['🇮🇪', 'Ireland'], DK: ['🇩🇰', 'Denmark'], SE: ['🇸🇪', 'Sweden'],
+    PL: ['🇵🇱', 'Poland'], RO: ['🇷🇴', 'Romania'], GR: ['🇬🇷', 'Greece'], HU: ['🇭🇺', 'Hungary'], LU: ['🇱🇺', 'Luxembourg'], PT: ['🇵🇹', 'Portugal'], AT: ['🇦🇹', 'Austria'], CH: ['🇨🇭', 'Switzerland'], FI: ['🇫🇮', 'Finland'], NO: ['🇳🇴', 'Norway'], CZ: ['🇨🇿', 'Czechia'] };
+  const STORE_COUNTRY = { 'United Kingdom': 'GB', 'United States': 'US', 'Canada': 'CA', 'Germany': 'DE', 'France': 'FR' };
   const bggBadge = () => `<a class="bggbadge" href="https://boardgamegeek.com" target="_blank" rel="noopener" title="Powered by BoardGameGeek"><img src="assets/powered-by-bgg.svg" alt="Powered by BGG"></a>`;
 
   const sb = CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY && window.supabase
@@ -66,21 +79,23 @@
     catalog: null, games: [], byName: {}, byId: {}, art: new Set(),
     session: null, me: null, items: {},
     f: { q: '', players: null, cats: new Set(), types: new Set(), time: '', weight: '', mine: '', sort: 'name' },
-    mode: localStorage.getItem('shelf_mode') || 'grid', shown: PAGE, wishTab: 'buy', shelfTab: 'all'
+    mode: localStorage.getItem('shelf_mode') || 'grid', shown: PAGE, wishTab: 'buy', shelfTab: 'all',
+    log: null, logKind: 'all', moves: null, meta: null
   };
+  S.f.origin = '';
   const authed = () => !!(S.me && S.me.username);
   const isAdmin = () => !!(S.me && S.me.is_admin);
 
   /* ------------------------------------------------------------ catalogue */
   async function loadCatalog(fresh) {
-    const cached = !fresh && localStorage.getItem('shelf_catalog_v2');
+    const cached = !fresh && localStorage.getItem('shelf_catalog_v3');
     if (cached) { try { setCatalog(JSON.parse(cached), true); } catch (e) {} }
     try {
       if (!sb) throw new Error('no database configured');
       const { data, error } = await sb.rpc('catalog');
       if (error) throw error;
       setCatalog(data);
-      try { localStorage.setItem('shelf_catalog_v2', JSON.stringify(data)); } catch (e) {}
+      try { localStorage.removeItem('shelf_catalog_v2'); localStorage.setItem('shelf_catalog_v3', JSON.stringify(data)); } catch (e) {}
     } catch (e) {
       console.warn('[shelf] catalogue:', e.message || e);
       if (S.catalog && !S.catalog.snapshot) return;
@@ -102,15 +117,28 @@
     S.games = cat.games.map(enrich);
     S.byName = Object.fromEntries(S.games.map(g => [g.name, g]));
     S.byId = Object.fromEntries(S.games.map(g => [g.id, g]));
+    S.byBgg = {};
+    S.games.forEach(g => { if (g.bggId && !S.byBgg[g.bggId]) S.byBgg[g.bggId] = g; });
     $('#genreList').innerHTML = [...new Set(S.games.map(g => g.genre))].filter(Boolean).sort().map(x => `<option value="${esc(x)}">`).join('');
-    const when = cat.pricesUpdated || cat.built;
-    $('#dataStamp').textContent = (cat.snapshot ? 'Offline copy · prices from ' : 'India prices updated ') + (when ? new Date(when).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '');
+    $('#gameNames').innerHTML = S.games.map(g => `<option value="${esc(g.name)}">`).join('');
+    stamp();
     renderAll();
     openFromHash();
   }
 
+  function stamp() {
+    const cat = S.catalog;
+    if (!cat) return;
+    const when = (S.meta && S.meta.prices_checked) || cat.pricesUpdated || cat.built;
+    $('#dataStampText').textContent = cat.snapshot ? 'Offline copy · prices from ' + fmtDate(when)
+      : 'India prices checked ' + (when ? ago(when) : '') + (cat.abroadUpdated ? ' · abroad ' + ago(cat.abroadUpdated) : '');
+  }
+
   function enrich(g) {
     g.id = g.id != null ? g.id : g.name;
+    g.origin = g.origin || 'list';
+    g.abroad = (g.abroad || []).filter(a => a.price);
+    g.sleeves = g.sleeves || [];
     ['minP', 'maxP', 'minT', 'maxT', 'age'].forEach(k => g[k] = g[k] == null ? null : +g[k]);
     g.cats = new Set([g.category, ...(g.alsoIn || [])].filter(c => CATS.includes(c)));
     if (g.maxP === 2) g.cats.add('Duels');
@@ -124,6 +152,10 @@
     (g.offers || []).forEach(o => { o.variant = isVariant(g.name, o.listing); });
     const inStock = (g.offers || []).filter(o => /in stock/i.test(o.status || '') && o.price);
     g.best = inStock.filter(o => !o.variant).sort((a, b) => a.price - b.price)[0] || null;
+    g.pre = g.best ? null : (g.offers || []).filter(o => o.price && !o.variant && /pre/i.test(o.status || '')).sort((a, b) => a.price - b.price)[0] || null;
+    const cut = Date.now() - 14 * 86400000;
+    g.drop = g.best && g.best.prev && g.best.prev > g.best.price && Date.parse(g.best.changed) > cut ? g.best.prev - g.best.price : 0;
+    g.cheapAbroad = g.abroad.slice().sort((a, b) => a.price - b.price)[0] || null;
     g.store = storeFor(g.buyLink);
     g.art = artFor(g);
     g.players = g.minP ? (g.minP === g.maxP || !g.maxP ? String(g.minP) : `${g.minP}–${g.maxP}`) : '';
@@ -160,7 +192,7 @@
   const onShelf = (g) => isOwned(g) || onWay(g);
   const onBuyList = (g) => !!my(g).interest && !onShelf(g);
   const onWishlist = (g) => !onShelf(g) && (statusOf(g) === 'Wishlist' || !!my(g).interest);
-  const bestPrice = (g) => (g.best && g.best.price) || g.price || null;
+  const bestPrice = (g) => (g.best && g.best.price) || null;
 
   /* ------------------------------------------------------------ filtering */
   function matches(g, skip) {
@@ -171,6 +203,12 @@
     if (skip !== 'types' && f.types.size && ![...f.types].every(t => g.types.includes(t))) return false;
     if (f.time) { const t = g.maxT || g.minT; if (f.time === '999') { if (!(t > 90)) return false; } else if (!(t && t <= +f.time)) return false; }
     if (f.weight && g.cx !== f.weight) return false;
+    if (f.origin) {
+      if (f.origin === 'list' && g.origin !== 'list') return false;
+      if (f.origin === 'instock' && !g.best) return false;
+      if (f.origin === 'india' && !(g.offers || []).length) return false;
+      if (f.origin === 'bgg' && g.origin !== 'bgg') return false;
+    }
     if (f.mine && authed()) {
       if (f.mine === 'owned' && !onShelf(g)) return false;
       if (f.mine === 'notowned' && onShelf(g)) return false;
@@ -191,7 +229,7 @@
     // Owned games float to the top when someone searches by player count: "what can we play tonight".
     return list.slice().sort((a, b) => (authed() && S.f.players ? (onShelf(b) - onShelf(a)) : 0) || by(a, b));
   }
-  const filtersActive = () => { const f = S.f; return !!(f.q || f.players || f.cats.size || f.types.size || f.time || f.weight || f.mine); };
+  const filtersActive = () => { const f = S.f; return !!(f.q || f.players || f.cats.size || f.types.size || f.time || f.weight || f.mine || f.origin); };
 
   /* ------------------------------------------------------------ shared bits */
   function initials(n) { return n.replace(/[^A-Za-z0-9 ]/g, '').split(' ').filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase(); }
@@ -223,8 +261,9 @@
     const m = my(g);
     const ed = onShelf(g) && m.edition && !/^standard/i.test(m.edition) ? `<span class="pill ed">${esc(m.edition.replace(g.name + ': ', '').slice(0, 26))}</span>` : '';
     const rank = g.bggRank ? `<span class="pill right">#${g.bggRank}</span>` : '';
-    const price = g.best ? `<b>${inr(g.best.price)}</b><span class="muted">${esc(g.best.store)}</span>`
-      : g.price ? `<b>${inr(g.price)}</b><span class="muted">${esc(g.store || 'list price')}</span>` : '<span class="muted">No price yet</span>';
+    const price = g.best ? `<b>${inr(g.best.price)}</b><span class="muted">${esc(g.best.store)}</span>${g.drop ? `<span class="drop" title="Was ${inr(g.best.prev)}">↓ ${inr(g.drop)}</span>` : ''}`
+      : g.pre ? `<b>${inr(g.pre.price)}</b><span class="muted">pre-order · ${esc(g.pre.store)}</span>`
+      : g.cheapAbroad ? `<span class="muted">Not in India · ${COUNTRY[g.cheapAbroad.c] ? COUNTRY[g.cheapAbroad.c][0] : g.cheapAbroad.c} ${inr(g.cheapAbroad.price)}</span>` : '<span class="muted">Not in stock in India</span>';
     return `<article class="game ${isOwned(g) ? 'owned' : onWay(g) ? 'onway' : ''}" data-g="${esc(g.name)}" tabindex="0">
       <div class="art">${artHTML(g)}${statusPill(g)}${ed}${rank}${heartBtn(g)}</div>
       <div class="gbody">
@@ -241,7 +280,7 @@
       <div class="lname"><b>${esc(g.name)}</b><span class="muted">${esc(g.genre || '')}${g.year ? ' · ' + g.year : ''}</span></div>
       <div class="lcell">👥 ${g.players || '?'}</div><div class="lcell">⏱ ${g.time ? g.time + '′' : '–'}</div>
       <div class="lcell">⚖ ${g.weight ? (+g.weight).toFixed(1) : '–'}</div><div class="lcell">${g.bggRank ? '#' + g.bggRank : ''}</div>
-      <div class="lcell">${statusPill(g)}</div><div class="lprice">${g.best ? inr(g.best.price) : g.price ? inr(g.price) : '—'}</div>
+      <div class="lcell">${statusPill(g)}</div><div class="lprice">${g.best ? inr(g.best.price) + (g.drop ? ' <span class="drop">↓</span>' : '') : g.pre ? inr(g.pre.price) + ' <small class="muted">pre</small>' : '—'}</div>
       <div class="lcell">${heartBtn(g)}</div></div>`;
   }
 
@@ -322,6 +361,7 @@
       ? t(all.filter(isOwned).length, 'on my shelf', 'green', 'shelf') + t(all.filter(onWay).length, 'on the way', 'amber', 'shelf') + t(all.filter(onBuyList).length, 'to buy', 'red', 'wishlist')
       : t(all.filter(g => g.best).length, 'in stock in India', '', 'games');
     el.innerHTML = html + `<a class="mini-more" href="#summary" data-nav="summary">Full summary →</a>`;
+    renderLiveLine();
 
     const row = (title, sub, list, more) => list.length ? `<section class="hrow"><div class="hrow-head"><div><h2>${title}</h2><p class="muted">${sub}</p></div>${more || ''}</div>
       <div class="hscroll">${list.map(cardHTML).join('')}</div></section>` : '';
@@ -332,9 +372,73 @@
       const fav = S.me.favourite_count;
       if (fav) rows += row(`On your shelf for ${fav}`, `Owned games that play at ${fav}`, all.filter(g => isOwned(g) && g.minP <= fav && fav <= g.maxP).sort((a, b) => (my(b).rating || 0) - (my(a).rating || 0)).slice(0, 12));
     }
+    rows += movesHTML();
     rows += row('Recently added', 'The newest games in the catalogue', all.slice().sort((a, b) => (+b.id || 0) - (+a.id || 0)).slice(0, 12), '<a class="btn sm" href="#games" data-nav="games" data-sort="new">See all</a>');
     rows += row('Quick to learn, quick to play', 'Light games under 30 minutes', all.filter(g => g.weight && g.weight < 1.8 && (g.maxT || g.minT) && (g.maxT || g.minT) <= 30 && g.art).sort((a, b) => (b.bggRating || 0) - (a.bggRating || 0)).slice(0, 12));
     $('#homeRows').innerHTML = rows;
+  }
+
+  /* ------------------------------------------------------------ live India prices */
+  function renderLiveLine() {
+    const el = $('#liveLine'), cat = S.catalog;
+    if (!cat || cat.snapshot) { el.hidden = true; return; }
+    const when = (S.meta && S.meta.prices_checked) || cat.pricesUpdated;
+    const changed = (S.meta && S.meta.prices_changed) || cat.pricesChanged;
+    el.hidden = false;
+    el.innerHTML = `<span class="live-dot"></span><b>Live</b> India prices checked ${esc(ago(when))}${changed ? ` · last change ${esc(ago(changed))}` : ''}
+      <span class="muted">· ${S.games.filter(g => g.best).length} games in stock across ${new Set(S.games.flatMap(g => (g.offers || []).map(o => o.store))).size} stores</span>`;
+  }
+  async function loadMoves() {
+    if (!sb) return;
+    const { data, error } = await sb.from('price_changes').select('bgg_id,name,store,listing,url,old_price,new_price,old_status,new_status,kind,at')
+      .in('kind', ['price', 'new', 'stock']).order('at', { ascending: false }).limit(60);
+    if (error) return;
+    S.moves = data;
+    if (currentView() === 'home') renderHome();
+  }
+  function moveHTML(m) {
+    const g = S.byBgg && S.byBgg[m.bgg_id];
+    const name = g ? g.name : (m.name || m.listing);
+    let what;
+    if (m.kind === 'price') {
+      const d = (m.new_price || 0) - (m.old_price || 0);
+      what = `<span class="${d < 0 ? 'down' : 'up'}">${d < 0 ? '↓' : '↑'} ${inr(Math.abs(d))}</span> <span class="muted">${inr(m.old_price)} → <b>${inr(m.new_price)}</b></span>`;
+    } else if (m.kind === 'new') what = `<span class="new">New</span> <b>${inr(m.new_price)}</b> <span class="muted">${esc(m.new_status || '')}</span>`;
+    else what = `<span class="${/in stock/i.test(m.new_status || '') ? 'down' : 'up'}">${esc(m.new_status || 'Out of stock')}</span> <span class="muted">was ${esc(m.old_status || '?')}</span>`;
+    return `<li ${g ? `data-g="${esc(g.name)}" tabindex="0"` : ''}><div><b>${esc(name)}</b><span class="muted small">${esc(m.store || '')} · ${esc(ago(m.at))}</span></div><div class="mv">${what}</div></li>`;
+  }
+  function movesHTML() {
+    if (!S.moves || !S.moves.length) return '';
+    const mine = authed() ? S.moves.filter(m => { const g = S.byBgg[m.bgg_id]; return g && (onWishlist(g) || onShelf(g)); }) : [];
+    const drops = S.moves.filter(m => m.kind === 'price' && m.new_price < m.old_price);
+    const list = (mine.length ? mine : S.moves).slice(0, 12);
+    return `<section class="hrow"><div class="hrow-head"><div><h2><span class="live-dot"></span> Live price moves in India</h2>
+      <p class="muted">${mine.length ? 'Games on your wishlist or shelf' : 'Every change BGFinder picks up, checked every 15 minutes'}${drops.length ? ` · ${drops.length} price drop${drops.length > 1 ? 's' : ''} recently` : ''}</p></div></div>
+      <ul class="moves">${list.map(moveHTML).join('')}</ul></section>`;
+  }
+  /* Supabase Realtime: the price job bumps one row; open pages reload their prices when it changes. */
+  function listenLive() {
+    if (!sb) return;
+    const apply = (row) => {
+      const prev = S.meta || {};
+      S.meta = row;
+      stamp(); renderLiveLine();
+      $('#liveDot').hidden = false;
+      const keys = ['prices_changed', 'catalog_changed', 'abroad_updated', 'sleeves_updated'];
+      if (prev.prices_checked && keys.some(k => row[k] && row[k] !== prev[k])) {
+        loadCatalog(true).then(() => { loadMoves(); if (row.prices_changed !== prev.prices_changed && row.last_changes) toast(`Prices updated · ${row.last_changes} change${row.last_changes > 1 ? 's' : ''} in Indian stores`); });
+      }
+    };
+    sb.from('site_meta').select('*').eq('id', 1).maybeSingle().then(({ data }) => { if (data) apply(data); });
+    try {
+      sb.channel('site-meta').on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'site_meta' }, (p) => apply(p.new)).subscribe();
+    } catch (e) { console.warn('[shelf] live updates off', e); }
+    // Fallback when the realtime connection is asleep (phones, background tabs): check when the page comes back.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      sb.from('site_meta').select('*').eq('id', 1).maybeSingle().then(({ data }) => { if (data) apply(data); });
+    });
+    setInterval(() => { stamp(); renderLiveLine(); }, 60000);
   }
 
   /* ------------------------------------------------------------ games page */
@@ -360,6 +464,7 @@
       : empty('🎲', 'No games match', 'Try fewer filters or a different player count.', '<button class="btn" id="clearAll2">Clear filters</button>');
     $('#moreBtn').hidden = list.length <= S.shown;
     $('#moreBtn').textContent = `Show more (${list.length - S.shown} left)`;
+    if (S.f.q !== S.bggAllQ) { S.bggAllQ = S.f.q; renderBggAll(); }
   }
 
   /* ------------------------------------------------------------ summary */
@@ -380,13 +485,14 @@
     let html = `<div class="sum-section"><h2 class="sec-title">The catalogue</h2><div class="tiles">
       ${tile(list.length, 'Total games')}${CATS.map(catTile).join('')}
       ${tile(avgW ? avgW.toFixed(2) : '–', 'Avg BGG weight /5')}${tile(Math.max(0, ...list.map(g => g.maxP || 0)), 'Largest group')}
-      ${tile(list.filter(g => g.best).length, 'In stock in India')}</div></div>`;
+      ${tile(list.filter(g => g.best).length, 'In stock in India')}${tile(list.filter(g => g.origin === 'list').length, 'Curated list')}
+      ${tile(list.filter(g => g.abroad.length).length, 'With prices abroad')}${tile(list.filter(g => g.sleeves.length).length, 'With sleeve sizes')}</div></div>`;
     if (a) {
       const owned = list.filter(isOwned), way = list.filter(onWay), shelf = [...owned, ...way];
       const buy = list.filter(onBuyList), wish = list.filter(onWishlist);
       const paid = shelf.filter(g => my(g).price_paid != null);
       const spent = sum(paid.map(g => my(g).price_paid));
-      const saved = sum(paid.filter(g => g.price).map(g => g.price - my(g).price_paid));
+      const value = sum(shelf.map(bestPrice));
       const ratings = shelf.map(g => my(g).rating).filter(x => x != null);
       const plays = sum(list.map(g => my(g).plays));
       const orig = shelf.filter(g => my(g).authenticity === 'VERIFIED ORIGINAL').length;
@@ -398,7 +504,7 @@
       html += `<div class="sum-section"><h2 class="sec-title">My collection <span class="muted">· only you can see this</span></h2><div class="tiles">
         ${tile(owned.length, 'Owned', 'green', 'data-nav="shelf"')}${tile(way.length, 'On the way', 'amber', 'data-nav="shelf"')}
         ${tile(buy.length, 'On buy list', 'red', 'data-nav="wishlist"')}${tile(wish.length, 'On wishlist', '', 'data-nav="wishlist"')}
-        ${tile(inr(spent), 'Spent so far')}${tile(inr(saved), 'Saved vs list price', 'green')}
+        ${tile(inr(spent), 'Spent so far')}${tile(inr(value), 'Shelf at today\'s India prices', 'green')}
         ${tile(inr(sum(buy.map(bestPrice))), 'Buy list at best price', 'red')}${tile(ratings.length ? avg(ratings).toFixed(1) : '–', 'My average rating')}
         ${tile(plays, 'Plays logged')}${tile(`${orig} / ${fake}`, 'Original / counterfeit')}${tile(unplayed, 'Owned, never played')}
         ${tile(shelf.length ? Math.round(sum(shelf.map(g => g.weight || 0)) / shelf.filter(g => g.weight).length * 100) / 100 || '–' : '–', 'Shelf avg weight')}
@@ -454,13 +560,14 @@
       return;
     }
     let run = 0;
-    $('#wishList').innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Game</th><th>Priority</th><th>Players</th><th class="num">List ₹</th><th class="num">Best in India</th><th>Where</th><th class="num">Running total</th><th></th></tr></thead><tbody>
+    $('#wishList').innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Game</th><th>Priority</th><th>Players</th><th class="num">Best in India</th><th>Where</th><th class="num">Cheapest abroad</th><th class="num">Running total</th><th></th></tr></thead><tbody>
       ${rows.map(g => { const m = my(g); run += +bestPrice(g) || 0;
         return `<tr class="clickable" data-g="${esc(g.name)}"><td class="thumb">${artHTML(g)}</td>
         <td><b>${esc(g.name)}</b><div class="muted small">${esc(g.genre || '')}${m.interest_since ? ' · added ' + fmtDate(m.interest_since) : ''}</div></td>
         <td><select class="inline" data-set="interest" data-id="${esc(g.id)}" aria-label="Priority for ${esc(g.name)}">${['', ...PRIORITY].map(p => `<option value="${p}" ${p === (m.interest || '') ? 'selected' : ''}>${p || 'Someday'}</option>`).join('')}</select></td>
-        <td>${g.players || '?'}</td><td class="num">${inr(g.price)}</td><td class="num"><b>${g.best ? inr(g.best.price) : '—'}</b></td>
-        <td>${g.best ? `<a href="${esc(g.best.url)}" target="_blank" rel="noopener">${esc(g.best.store)} ↗</a>` : g.buyLink ? `<a href="${esc(g.buyLink)}" target="_blank" rel="noopener">${esc(g.store)} ↗</a>` : '<span class="muted">—</span>'}</td>
+        <td>${g.players || '?'}</td><td class="num"><b>${g.best ? inr(g.best.price) : g.pre ? inr(g.pre.price) : '—'}</b>${g.drop ? `<div class="drop small">↓ ${inr(g.drop)}</div>` : g.pre ? '<div class="muted small">pre-order</div>' : ''}</td>
+        <td>${g.best || g.pre ? `<a href="${esc((g.best || g.pre).url)}" target="_blank" rel="noopener">${esc((g.best || g.pre).store)} ↗</a>` : g.buyLink ? `<a href="${esc(g.buyLink)}" target="_blank" rel="noopener">${esc(g.store)} ↗</a>` : '<span class="muted">Not in stock</span>'}</td>
+        <td class="num">${g.cheapAbroad ? `<span title="${esc((COUNTRY[g.cheapAbroad.c] || [, g.cheapAbroad.c])[1])}, without shipping">${(COUNTRY[g.cheapAbroad.c] || [g.cheapAbroad.c])[0]} ${inr(g.cheapAbroad.price)}</span>` : '<span class="muted">—</span>'}</td>
         <td class="num muted">${inr(run)}</td>
         <td class="actions"><button class="btn xs" data-quick="Owned" data-id="${esc(g.id)}" title="I bought it">Bought</button><button class="icon-btn" data-quick="remove" data-id="${esc(g.id)}" title="Remove from wishlist" aria-label="Remove">✕</button></td></tr>`; }).join('')}
       </tbody></table></div>`;
@@ -484,28 +591,57 @@
     const all = S.games.filter(onShelf);
     const paid = all.filter(g => my(g).price_paid != null);
     const spent = sum(paid.map(g => my(g).price_paid));
-    const saved = sum(paid.filter(g => g.price).map(g => g.price - my(g).price_paid));
     $('#shelfTotals').innerHTML = tile(all.filter(isOwned).length, 'Owned', 'green') + tile(all.filter(onWay).length, 'On the way', 'amber')
-      + tile(inr(spent), 'Spent') + tile(inr(saved), 'Saved vs list', 'green') + tile(sum(all.map(g => my(g).plays)), 'Plays')
+      + tile(inr(spent), 'Spent') + tile(inr(sum(all.map(bestPrice))), 'At today\'s India prices', 'green') + tile(sum(all.map(g => my(g).plays)), 'Plays')
       + tile(`${all.filter(g => my(g).authenticity === 'VERIFIED ORIGINAL').length} / ${all.filter(g => my(g).authenticity === 'SUSPECTED COUNTERFEIT').length}`, 'Original / counterfeit');
     $$('#shelfTabs button').forEach(b => b.classList.toggle('on', b.dataset.st === S.shelfTab));
+    $('#shelfQ').hidden = S.shelfTab === 'sleeves'; $('#shelfSort').hidden = S.shelfTab === 'sleeves';
+    if (S.shelfTab === 'sleeves') { $('#shelfList').innerHTML = sleevePlan(all.filter(isOwned)); return; }
     const list = shelfRows();
     if (!all.length) {
       $('#shelfList').innerHTML = empty('📦', 'Your shelf is empty', 'Open a game and set its status to Owned, On the way or DIY. Add what you paid, the edition and your rating.', '<button class="btn primary" data-nav="games">Find a game</button>');
       return;
     }
-    $('#shelfList').innerHTML = list.length ? `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Game</th><th>Status</th><th>Edition</th><th>Copy</th><th class="num">Paid</th><th class="num">List</th><th class="num">Saved</th><th class="num">Rating</th><th class="num">Plays</th></tr></thead><tbody>
-      ${list.map(g => { const m = my(g); const sv = m.price_paid != null && g.price ? g.price - m.price_paid : null;
+    $('#shelfList').innerHTML = list.length ? `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Game</th><th>Status</th><th>Edition</th><th>Copy</th><th class="num">Paid</th><th class="num">India now</th><th>Sleeves</th><th class="num">Rating</th><th class="num">Plays</th></tr></thead><tbody>
+      ${list.map(g => { const m = my(g);
         return `<tr class="clickable" data-g="${esc(g.name)}"><td class="thumb">${artHTML(g)}</td><td><b>${esc(g.name)}</b><div class="muted small">${g.players ? g.players + ' players' : ''}${g.time ? ' · ' + g.time + ' min' : ''}</div></td>
         <td><span class="st-dot ${statusOf(g) === 'On the way' ? 'way' : ''}">${esc(statusOf(g))}</span></td><td>${esc((m.edition || '').replace(g.name + ': ', '')) || '<span class="muted">Standard</span>'}</td><td>${authTag(m.authenticity)}</td>
-        <td class="num">${inr(m.price_paid)}</td><td class="num muted">${inr(g.price)}</td><td class="num ${sv > 0 ? 'save-pos' : sv < 0 ? 'save-neg' : ''}">${sv == null ? '—' : inr(sv)}</td>
+        <td class="num">${inr(m.price_paid)}</td><td class="num muted">${inr(bestPrice(g))}</td><td class="small">${sleeveShort(g)}</td>
         <td class="num">${m.rating != null ? `<b>${m.rating}</b>/10` : '—'}</td>
         <td class="num"><span class="plays"><button class="icon-btn" data-plays="-1" data-id="${esc(g.id)}" aria-label="One less play">−</button><b>${m.plays || 0}</b><button class="icon-btn" data-plays="1" data-id="${esc(g.id)}" aria-label="Log a play">+</button></span></td></tr>`; }).join('')}
       </tbody></table></div>` : empty('🔎', 'No matches', 'Nothing on your shelf matches that filter.');
   }
+  const sleeveSize = (x) => `${+x.w} × ${+x.h} mm`;
+  function sleeveShort(g) {
+    if (!g.sleeves.length) return '<span class="muted">—</span>';
+    const by = {};
+    g.sleeves.forEach(x => { const k = sleeveSize(x); by[k] = (by[k] || 0) + (x.cards || 0); });
+    return Object.entries(by).map(([k, n]) => `<span class="sl">${n} × ${k}</span>`).join('');
+  }
+  /* What to buy to sleeve every owned game: grouped by size, packs of 100. */
+  function sleevePlan(owned) {
+    const sizes = {}, none = [];
+    owned.forEach(g => {
+      if (!g.sleeves.length) { none.push(g); return; }
+      const per = {};
+      g.sleeves.forEach(x => { const k = sleeveSize(x); per[k] = per[k] || { cards: 0, label: x.label, w: +x.w, h: +x.h }; per[k].cards += x.cards || 0; });
+      Object.entries(per).forEach(([k, v]) => { const s = sizes[k] = sizes[k] || { k, w: v.w, h: v.h, label: v.label, cards: 0, games: [] }; s.cards += v.cards; s.games.push([g, v.cards]); if (!s.label) s.label = v.label; });
+    });
+    const list = Object.values(sizes).sort((a, b) => b.cards - a.cards);
+    if (!owned.length) return empty('🃏', 'No owned games yet', 'Mark games as Owned and their sleeve sizes show up here as a shopping list.');
+    const total = sum(list.map(x => x.cards));
+    return `<div class="tiles">${tile(total.toLocaleString('en-IN'), 'Cards to sleeve')}${tile(list.length, 'Sleeve sizes')}${tile(Math.ceil(list.reduce((n, x) => n + Math.ceil(x.cards / 100), 0)), 'Packs of 100')}${tile(none.length, 'Owned, no sleeve data')}</div>
+      <div class="table-wrap"><table class="data"><thead><tr><th>Size</th><th>Type</th><th class="num">Cards</th><th class="num">Packs of 100</th><th>Games</th><th></th></tr></thead><tbody>
+      ${list.map(x => `<tr><td><b>${esc(x.k)}</b></td><td>${esc(x.label || '')}</td><td class="num">${x.cards}</td><td class="num">${Math.ceil(x.cards / 100)}</td>
+        <td class="small">${x.games.sort((a, b) => b[1] - a[1]).map(([g, n]) => `<a href="#game=${encodeURIComponent(g.name)}" data-g="${esc(g.name)}">${esc(g.name)}</a> <span class="muted">${n}</span>`).join(', ')}</td>
+        <td><a class="btn xs" href="https://www.amazon.in/s?k=${encodeURIComponent(`board game card sleeves ${x.w}x${x.h} mm`)}" target="_blank" rel="noopener">Find ↗</a></td></tr>`).join('')}
+      </tbody></table></div>
+      ${none.length ? `<p class="muted small" style="margin-top:12px">No sleeve data for: ${none.map(g => esc(g.name)).join(', ')}. Many of these have no cards; for the rest, check the game's page on BoardGameGeek.</p>` : ''}
+      <p class="muted small">Card counts and sizes from <a href="https://sleevekings.com/" target="_blank" rel="noopener">Sleeve Kings</a>' public sleeve list. Expansions are not included.</p>`;
+  }
   function exportShelf() {
-    const rows = [['Game', 'Status', 'Priority', 'Edition', 'Authenticity', 'Price paid', 'List price', 'Rating', 'Plays', 'Notes', 'BGG']];
-    S.games.filter(g => S.items[g.id]).forEach(g => { const m = my(g); rows.push([g.name, m.status || '', m.interest || '', m.edition || '', m.authenticity || '', m.price_paid ?? '', g.price ?? '', m.rating ?? '', m.plays || 0, m.notes || '', g.bggLink || '']); });
+    const rows = [['Game', 'Status', 'Priority', 'Edition', 'Authenticity', 'Price paid', 'Best India price now', 'Rating', 'Plays', 'Sleeves', 'Notes', 'BGG']];
+    S.games.filter(g => S.items[g.id]).forEach(g => { const m = my(g); rows.push([g.name, m.status || '', m.interest || '', m.edition || '', m.authenticity || '', m.price_paid ?? '', bestPrice(g) ?? '', m.rating ?? '', m.plays || 0, g.sleeves.map(x => `${x.cards} x ${sleeveSize(x)}`).join('; '), m.notes || '', g.bggLink || '']); });
     const csv = rows.map(r => r.map(c => /[",\n]/.test(String(c)) ? `"${String(c).replace(/"/g, '""')}"` : c).join(',')).join('\n');
     const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([csv], { type: 'text/csv' })), download: `game-shelf-${S.me.username}.csv` });
     a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
@@ -537,10 +673,33 @@
     };
     const xsec = (type, title, hint) => { const list = xs.filter(x => x.type === type); return list.length ? `<div class="dsec"><h3>${title} <span class="count">${list.length}</span></h3>${hint ? `<p class="muted small">${hint}</p>` : ''}<div class="xlist">${list.map(xLink).join('')}</div></div>` : ''; };
     const ordered = (g.offers || []).slice().sort((a, b) => (a === g.best ? -1 : b === g.best ? 1 : 0) || (a.variant - b.variant) || ((a.price || 1e9) - (b.price || 1e9)));
+    const moved = (o) => o.prev && o.prev !== o.price && o.changed ? `<span class="mv ${o.price < o.prev ? 'down' : 'up'}" title="Was ${inr(o.prev)} until ${fmtDate(o.changed)}">${o.price < o.prev ? '↓' : '↑'} ${inr(Math.abs(o.price - o.prev))} · ${esc(ago(o.changed))}</span>` : '';
     const offers = ordered.map(o => `<a class="offer ${o === g.best ? 'best' : ''}" href="${esc(o.url)}" target="_blank" rel="noopener">
-      <span><b>${esc(o.store)}</b>${o === g.best ? ' <span class="st in">· best price</span>' : ''}<br><span class="st">${esc(o.listing)}${o.variant ? ' · <i>different edition / variant</i>' : ''}</span></span>
+      <span><b>${esc(o.store)}</b>${o === g.best ? ' <span class="st in">· best price</span>' : ''}<br><span class="st">${esc(o.listing)}${o.variant ? ' · <i>different edition / variant</i>' : ''}</span>${moved(o)}</span>
       <span class="st ${/in stock/i.test(o.status) ? 'in' : ''}">${esc(o.status || '')}</span><b>${inr(o.price)}</b></a>`).join('');
-    const sheetLink = g.buyLink ? `<a class="offer" href="${esc(g.buyLink)}" target="_blank" rel="noopener"><span><b>${esc(g.store || 'Saved link')}</b><br><span class="st">Saved store link</span></span><span class="st">list price</span><b>${inr(g.price)}</b></a>` : '';
+    const sheetLink = !offers && g.buyLink ? `<a class="offer" href="${esc(g.buyLink)}" target="_blank" rel="noopener"><span><b>${esc(g.store || 'Saved link')}</b><br><span class="st">Saved store link</span></span><span class="st"></span><b>↗</b></a>` : '';
+    // Prices abroad: BoardGamePrices (cheapest English edition per country) + search links to the stores, by country.
+    const flag = (c) => (COUNTRY[c] || ['🏳️', c]);
+    const MAIN = ['US', 'GB', 'CA', 'DE', 'FR'];
+    const abroadSorted = g.abroad.slice().sort((a, b) => (MAIN.includes(b.c) - MAIN.includes(a.c)) || a.price - b.price);
+    const aTile = (a) => `<a class="atile" href="${esc(a.link || 'https://boardgameprices.co.uk/')}" target="_blank" rel="noopener">
+      <span class="ac">${flag(a.c)[0]} ${esc(flag(a.c)[1])}</span><b>${inr(a.price)}</b>
+      <span class="st ${a.stock === 'Y' ? 'in' : ''}">${a.stock === 'Y' ? 'In stock' : a.stock === 'P' ? 'Pre-order' : a.stock === 'N' ? 'Out of stock' : 'Stock unknown'}${a.ship ? ` · +${inr(a.ship)} ship` : ''}</span></a>`;
+    const mainA = abroadSorted.filter(a => MAIN.includes(a.c)), restA = abroadSorted.filter(a => !MAIN.includes(a.c));
+    const abroadRows = g.abroad.length ? `<div class="agrid">${(mainA.length ? mainA : restA.slice(0, 4)).map(aTile).join('')}</div>
+      ${mainA.length && restA.length ? `<details class="amore"><summary>${restA.length} more countr${restA.length > 1 ? 'ies' : 'y'} in Europe · from ${inr(Math.min(...restA.map(a => a.price)))}</summary><div class="agrid">${restA.map(aTile).join('')}</div></details>` : ''}` : '';
+    const byCountry = {};
+    (S.catalog.abroadStores || []).forEach(st => { (byCountry[st.country] = byCountry[st.country] || []).push(st); });
+    const abroadLinks = Object.entries(byCountry).map(([c, list]) => `<div class="cstores"><span class="cname">${flag(STORE_COUNTRY[c] || '')[0]} ${esc(c)}</span>${list.map(st =>
+      `<a href="${esc(st.search ? st.search.replace('{q}', q) : st.url)}" target="_blank" rel="noopener" ${st.note ? `title="${esc(st.note)}"` : ''}>${esc(st.name)}${st.note ? ' *' : ''}</a>`).join('')}</div>`).join('');
+    const india = bestPrice(g);
+    const abroadNote = g.cheapAbroad && india ? (g.cheapAbroad.price < india
+      ? `Cheapest abroad is ${inr(india - g.cheapAbroad.price)} less than in India, before shipping and import duty.`
+      : `India is cheaper than anywhere abroad right now.`) : '';
+    const sleeveHTML = g.sleeves.length ? `<div class="dsec"><h3>Card sleeves <span class="count">${sum(g.sleeves.map(x => x.cards || 0))} cards</span></h3>
+      <div class="sleeves">${g.sleeves.map(x => `<div class="slv"><b>${x.cards}</b><span>${esc(sleeveSize(x))}</span><small>${esc(x.label || '')}</small></div>`).join('')}</div>
+      <p class="muted small">Base game, from <a href="https://sleevekings.com/" target="_blank" rel="noopener">Sleeve Kings</a>' sleeve list. <a href="https://www.amazon.in/s?k=${encodeURIComponent(`card sleeves ${+g.sleeves[0].w}x${+g.sleeves[0].h} mm`)}" target="_blank" rel="noopener">Find sleeves in India ↗</a></p></div>`
+      : isOwned(g) && g.bggLink ? `<div class="dsec"><h3>Card sleeves</h3><p class="muted small">No sleeve data for this one (it may have no cards). <a href="${esc(g.bggLink)}" target="_blank" rel="noopener">Check its BoardGameGeek page ↗</a></p></div>` : '';
     const fact = (k, v) => v ? `<div class="fact"><div class="k">${k}</div><div class="v">${v}</div></div>` : '';
     const typeKeys = new Set(g.types.map(norm)), seen = new Set();
     const tags = [...(g.tags || []), ...(g.mechanics || [])].filter(t => { const k = norm(t); if (typeKeys.has(k) || seen.has(k)) return false; seen.add(k); return true; });
@@ -561,11 +720,18 @@
             ${fact('BGG rating', g.bggRating ? (+g.bggRating).toFixed(2) : '')}${fact('BGG rank', g.bggRank ? '#' + g.bggRank : '')}
           </div>
           <div class="taglist">${g.types.map(t => `<button class="chip on" data-t="${esc(t)}">${esc(t)}</button>`).join('')}${tags.map(t => `<button class="chip" data-q="${esc(t)}">${esc(t)}</button>`).join('')}</div>
-          ${g.description ? `<div class="desc">${esc(g.description)}${g.descriptionCut ? '…' : ''}</div>` : ''}
-          ${g.bggId ? `<div class="bggcredit">${bggBadge()}<span>Game details, art and ratings from <a href="${esc(g.bggLink)}" target="_blank" rel="noopener">BoardGameGeek</a>${g.descriptionCut ? ` · <a href="${esc(g.bggLink)}" target="_blank" rel="noopener">full description ↗</a>` : ''}</span></div>` : ''}
+          ${g.description ? `<div class="desc">${esc(g.description)}${g.descriptionCut ? '…' : ''}</div>` : g.hasDesc ? '<div class="desc clamp" id="descBox"><span class="muted">Loading description…</span></div>' : ''}
+          ${g.bggId ? `<div class="bggcredit">${bggBadge()}<span>Game details, art and ratings from <a href="${esc(g.bggLink)}" target="_blank" rel="noopener">BoardGameGeek</a></span></div>` : ''}
           ${mineHTML(g)}
-          <div class="dsec"><h3>Buy in India</h3>
-            <div class="offers">${offers}${sheetLink}${!offers && !sheetLink ? '<div class="muted">No live listing found. Try the stores below.</div>' : ''}</div></div>
+          ${historyHTML(g)}
+          <div class="dsec"><h3>Buy in India <span class="muted small live-note"><span class="live-dot"></span> live · checked every 15 min</span></h3>
+            <div class="offers">${offers}${sheetLink}${!offers && !sheetLink ? '<div class="muted">No Indian store has it listed on BGFinder right now. Try the stores below.</div>' : ''}</div></div>
+          <div class="dsec"><h3>Prices abroad <span class="muted small">English editions · without shipping</span></h3>
+            ${abroadRows || '<div class="muted small">No prices abroad found yet.</div>'}
+            ${abroadNote ? `<p class="muted small">${abroadNote}</p>` : ''}
+            <p class="muted small">Per-country prices from <a href="https://boardgameprices.co.uk/" target="_blank" rel="noopener">BoardGamePrices.co.uk</a>, which covers stores like Zatu, Magic Madhouse and Miniature Market; it doesn't name the store, so tap through to see it. Or search a store directly:</p>
+            <div class="abroad-links">${abroadLinks}</div></div>
+          ${sleeveHTML}
           ${xsec('Expansion', 'Expansions', 'These need the base game. Standalone spin-offs have their own cards.')}
           ${xsec('Edition', 'Editions', 'Mark which one you own under My copy → Edition.')}
           ${xsec('Accessory', 'Accessories & upgrades', '')}
@@ -580,11 +746,27 @@
     const full = d.querySelector('img[data-full]');
     if (full) { const im = new Image(); im.referrerPolicy = 'no-referrer'; im.onload = () => { full.src = im.src; }; im.src = full.dataset.full; }
     wireMine(d, g);
+    loadDescription(g);
+    if (authed() && !S.log) loadLog().then(() => { const box = d.querySelector('#histBox'); if (box && S.byName[name] === g) box.outerHTML = historyHTML(g); });
     if (!d.open) d.showModal();
     d.querySelector('.dwrap').scrollTop = 0;
     // A history entry per opened game, so the phone's Back button closes the popup.
     const h = '#game=' + encodeURIComponent(g.name);
     if (location.hash === h) {} else if (location.hash.startsWith('#game=')) history.replaceState(null, '', h); else history.pushState({ game: g.name }, '', h);
+  }
+
+  async function loadDescription(g) {
+    const box = $('#descBox');
+    if (!box || !g.bggId || !sb) return;
+    if (g._desc == null) {
+      const { data } = await sb.from('bgg').select('description').eq('bgg_id', g.bggId).maybeSingle();
+      g._desc = (data && data.description) || '';
+    }
+    const el = $('#descBox');
+    if (!el) return;
+    el.textContent = new DOMParser().parseFromString(g._desc, 'text/html').documentElement.textContent;
+    if (g._desc.length > 700) { const b = document.createElement('button'); b.className = 'link small more-desc'; b.textContent = 'Read more'; b.onclick = () => { el.classList.remove('clamp'); b.remove(); }; el.after(b); }
+    else el.classList.remove('clamp');
   }
 
   function quickHTML(g) {
@@ -641,6 +823,7 @@
         if (error) throw error;
         S.items[id] = data;
       }
+      if (S.log) loadLog().then(() => { if (currentView() === 'log') renderLog(); const box = $('#detail[open] #histBox'); const g = S.byId[id]; if (box && g) box.outerHTML = historyHTML(g); });
       if (stEl) stEl.textContent = '· saved ✓';
       if (opts.toast) toast(opts.toast);
       renderAll(true);
@@ -682,6 +865,149 @@
     if ($('#detail').open) setTimeout(() => openGame(g.name), 0);
   }
 
+  /* ------------------------------------------------------------ log */
+  async function loadLog() {
+    if (!authed()) return;
+    const { data, error } = await sb.from('user_log').select('*').order('created_at', { ascending: false }).limit(1000);
+    if (error) { console.warn('[shelf] log:', error.message); S.log = []; return; }
+    S.log = data;
+  }
+  const logDate = (e) => e.happened_on || e.created_at;
+  function logBits(e) {
+    const b = [];
+    if (e.rating != null) b.push(`<span class="lb rate">★ ${+e.rating}/10${e.rating_from != null && +e.rating_from !== +e.rating ? ` <small>was ${+e.rating_from}</small>` : ''}</span>`);
+    if (e.plays) b.push(`<span class="lb play">${e.plays > 0 ? '+' + e.plays : e.plays} play${Math.abs(e.plays) > 1 ? 's' : ''}</span>`);
+    if (e.status) b.push(`<span class="lb st">${e.status === 'Removed' ? 'Removed from shelf' : '→ ' + esc(e.status)}</span>`);
+    if (e.interest) b.push(`<span class="lb pr">${e.interest === 'None' ? 'Priority cleared' : 'Priority: ' + esc(e.interest)}</span>`);
+    return b.join('');
+  }
+  function logEntryHTML(e, withGame) {
+    const g = S.byId[e.game_id];
+    return `<div class="logrow" data-log="${e.id}">
+      ${withGame && g ? `<div class="lart" data-g="${esc(g.name)}">${artHTML(g)}</div>` : ''}
+      <div class="lmain">${withGame && g ? `<b class="lgame" data-g="${esc(g.name)}">${esc(g.name)}</b>` : ''}
+        <div class="lbits">${logBits(e)}</div>${e.note ? `<p class="lnote">${esc(e.note)}</p>` : ''}</div>
+      <div class="lwhen">${e.happened_on ? `<b>${fmtDate(e.happened_on)}</b>` : `<span class="muted" title="No date given">undated</span>`}
+        <span class="muted small">${e.auto ? 'auto · ' : ''}${ago(e.updated_at || e.created_at)}</span>
+        <button class="link small" data-log-edit="${e.id}">Edit</button></div></div>`;
+  }
+  function historyHTML(g) {
+    if (!authed()) return '';
+    const list = (S.log || []).filter(e => e.game_id === g.id).slice(0, 6);
+    return `<div class="dsec" id="histBox"><h3>My log for this game ${S.log ? `<span class="count">${(S.log || []).filter(e => e.game_id === g.id).length}</span>` : ''}</h3>
+      ${list.length ? `<div class="loglist compact">${list.map(e => logEntryHTML(e, false)).join('')}</div>` : '<p class="muted small">Nothing logged yet. Ratings, plays and status changes above are logged automatically.</p>'}
+      <div class="form-actions"><button class="btn sm" data-log-new="${esc(g.name)}">＋ Log an update</button>${list.length ? '<a class="btn sm ghost" href="#log" data-nav="log">Full log</a>' : ''}</div></div>`;
+  }
+  async function renderLog() {
+    if (!authed()) return;
+    if (!S.log) { $('#logList').innerHTML = '<div class="muted">Loading your log…</div>'; await loadLog(); }
+    const all = S.log || [];
+    const year = new Date().getFullYear();
+    const thisYear = all.filter(e => new Date(logDate(e)).getFullYear() === year);
+    $('#logTotals').innerHTML = tile(all.length, 'Entries') + tile(sum(thisYear.map(e => Math.max(0, e.plays || 0))), `Plays logged in ${year}`)
+      + tile(new Set(all.filter(e => e.rating != null).map(e => e.game_id)).size, 'Games rated') + tile(all.filter(e => e.note).length, 'Notes')
+      + tile(new Set(thisYear.map(e => e.game_id)).size, `Games touched in ${year}`);
+    $$('#logTabs button').forEach(b => b.classList.toggle('on', b.dataset.lk === S.logKind));
+    const q = norm($('#logQ').value);
+    const k = S.logKind;
+    const list = all.filter(e => {
+      const g = S.byId[e.game_id];
+      if (q && !(g && q.split(' ').every(w => g.nameKey.includes(w)))) return false;
+      if (k === 'rating') return e.rating != null;
+      if (k === 'plays') return !!e.plays;
+      if (k === 'status') return !!(e.status || e.interest);
+      if (k === 'note') return !!e.note;
+      return true;
+    }).sort((a, b) => Date.parse(logDate(b)) - Date.parse(logDate(a)) || b.id - a.id);
+    if (!all.length) {
+      $('#logList').innerHTML = empty('📓', 'Your log is empty', 'Rate a game, add a play or change its status and it shows up here. Or log an update by hand, with or without a date.', '<button class="btn primary" data-log-new>＋ Log an update</button>');
+      return;
+    }
+    const groups = [];
+    list.forEach(e => {
+      const d = new Date(logDate(e));
+      const key = d.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+      if (!groups.length || groups[groups.length - 1][0] !== key) groups.push([key, []]);
+      groups[groups.length - 1][1].push(e);
+    });
+    $('#logList').innerHTML = list.length ? groups.map(([key, es]) => `<h3 class="log-month">${esc(key)}</h3><div class="loglist">${es.map(e => logEntryHTML(e, true)).join('')}</div>`).join('')
+      : empty('🔎', 'No matches', 'Nothing in your log matches that filter.');
+  }
+  let logEditing = null;
+  function openLogDialog(gameName, entry) {
+    if (!authed()) { openAuth('signin'); return; }
+    const d = $('#logDlg'), f = $('#logForm');
+    f.reset();
+    logEditing = entry || null;
+    $('#logTitle').textContent = entry ? 'Edit log entry' : 'Log an update';
+    $('#logDelete').hidden = !entry;
+    f.elements.game.disabled = !!entry;
+    f.elements.status.closest('label').hidden = !!entry;
+    const g = entry ? S.byId[entry.game_id] : gameName ? S.byName[gameName] : null;
+    f.elements.game.value = g ? g.name : '';
+    f.elements.date.value = entry && entry.happened_on || '';
+    f.elements.plays.value = entry ? entry.plays || 0 : 0;
+    f.elements.note.value = entry && entry.note || '';
+    setLogStars(entry && entry.rating != null ? +entry.rating : null);
+    $('#logMsg').textContent = '';
+    if (!d.open) d.showModal();
+    setTimeout(() => (g ? f.elements.date : f.elements.game).focus(), 30);
+  }
+  function setLogStars(v) {
+    const f = $('#logForm');
+    f.elements.rating.value = v == null ? '' : v;
+    $('#logStars').innerHTML = Array.from({ length: 10 }, (_, i) => `<button type="button" data-v="${i + 1}" class="${v && i < v ? 'on' : ''}" aria-label="${i + 1} out of 10">★</button>`).join('') + `<span class="rv">${v ? v + '/10' : 'no rating'}</span>`;
+  }
+  async function submitLog(e) {
+    e.preventDefault();
+    const f = e.target, btn = f.querySelector('button[type=submit]');
+    const g = logEditing ? S.byId[logEditing.game_id] : S.byName[f.elements.game.value.trim()] || S.games.find(x => x.nameKey === norm(f.elements.game.value));
+    if (!g) { $('#logMsg').textContent = 'Pick a game from the list.'; return; }
+    const rating = f.elements.rating.value === '' ? null : +f.elements.rating.value;
+    const plays = +f.elements.plays.value || 0, note = f.elements.note.value.trim(), date = f.elements.date.value || null;
+    const status = logEditing ? null : f.elements.status.value || null;
+    if (!logEditing && rating == null && !plays && !status && !note) { $('#logMsg').textContent = 'Add a rating, a play, a status or a note.'; return; }
+    btn.disabled = true; $('#logMsg').textContent = 'Saving…'; $('#logMsg').className = 'auth-msg ok';
+    let error;
+    if (logEditing) ({ error } = await sb.from('user_log').update({ happened_on: date, rating, plays: plays || null, note: note || null, updated_at: new Date().toISOString() }).eq('id', logEditing.id));
+    else ({ error } = await sb.rpc('log_update', { p_game: g.id, p_date: date, p_rating: rating, p_plays: plays, p_status: status, p_note: note || null }));
+    btn.disabled = false;
+    if (error) { $('#logMsg').textContent = error.message; $('#logMsg').className = 'auth-msg'; return; }
+    $('#logDlg').close();
+    toast(logEditing ? 'Log entry updated ✓' : `Logged for ${g.name} ✓`);
+    await Promise.all([loadLog(), logEditing ? null : loadItems()]);
+    renderAll(true);
+    if ($('#detail').open && S.byName[g.name]) openGame(g.name);
+  }
+
+  /* ------------------------------------------------------------ search all of BoardGameGeek */
+  let bggAllSeq = 0;
+  async function renderBggAll() {
+    const el = $('#bggAll'), q = (S.f.q || '').trim();
+    if (!sb || q.length < 3) { el.hidden = true; return; }
+    const seq = ++bggAllSeq;
+    const { data, error } = await sb.rpc('search_bgg', { q });
+    if (seq !== bggAllSeq) return;
+    const hits = (data || []).filter(h => !h.game_id);
+    if (error || !hits.length) { el.hidden = true; return; }
+    el.hidden = false;
+    el.innerHTML = `<div class="hrow-head"><div><h2>More on BoardGameGeek</h2><p class="muted">Ranked games matching “${esc(q)}” that aren't on the site yet.${authed() ? ' Add one to track it.' : ''}</p></div></div>
+      <div class="bgg-hits">${hits.slice(0, 18).map(h => `<div class="bgg-hit">
+        ${h.thumb ? `<img src="${esc(h.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '<span class="ph sm"></span>'}
+        <div><b>${esc(h.name)}</b><span class="muted small">${h.year || ''}${h.rank ? ` · BGG #${h.rank}` : ''}${h.rating ? ` · ★ ${(+h.rating).toFixed(1)}` : ''}</span></div>
+        ${authed() ? `<button class="btn xs" data-bgg-add="${h.bgg_id}">＋ Add</button>` : `<a class="btn xs ghost" href="https://boardgamegeek.com/boardgame/${h.bgg_id}" target="_blank" rel="noopener">BGG ↗</a>`}</div>`).join('')}</div>
+      ${authed() ? '' : '<p class="muted small"><button class="link" data-auth="signin">Sign in</button> to add any of these to your wishlist or shelf.</p>'}`;
+  }
+  async function bggAdd(btn) {
+    btn.disabled = true; btn.textContent = 'Adding…';
+    try {
+      const g = await jobs('addFromBgg', { id: btn.dataset.bggAdd });
+      await loadCatalog(true);
+      toast(`${g.name} added ✓`);
+      if (S.byName[g.name]) openGame(g.name);
+    } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = '＋ Add'; }
+  }
+
   /* ------------------------------------------------------------ account */
   function renderAccount() {
     if (!authed()) return;
@@ -702,10 +1028,15 @@
         : '<p class="muted">You sign in with Google, so there is no password to manage here.</p>'}
       <form id="emailChange" class="stack-form"><label>Change email<input name="email" type="email" autocomplete="email" placeholder="new@example.com" required></label><div class="form-actions"><button class="btn" type="submit">Send confirmation</button><span class="muted" id="emcMsg"></span></div></form>
       <div class="danger"><button class="btn" id="exportAll">Download my data (CSV)</button><button class="btn" id="signoutAll">Sign out on all devices</button></div>`;
+    $('#accImport').innerHTML = `<h2>Import from BoardGameGeek</h2>
+      <p class="muted">Bring in your BGG collection: owned games, wishlist (with priorities), pre-orders, your ratings and play counts. Nothing you've already set here is overwritten.</p>
+      <form id="bggImportForm" class="stack-form"><label>BoardGameGeek username<input name="username" required maxlength="40" autocomplete="off" placeholder="your BGG username"></label>
+        <div class="form-actions"><button class="btn primary" type="submit">Import my collection</button><span class="muted" id="impMsg"></span></div></form>
+      <p class="muted small">Your collection must be public on BGG. Large collections can take a minute.</p>`;
     if (isAdmin()) {
       $('#accAdmin').innerHTML = `<h2>Owner tools</h2>
-        <div class="form-actions wrap"><button class="btn" id="jobRefresh">↻ Refresh prices &amp; BGG data</button><button class="btn" id="jobMirror">⇄ Copy my data to the Google Sheet</button><a class="btn" href="#add" data-nav="add">＋ Add a game</a></div>
-        <p class="muted small" id="jobMsg">These also run automatically every night at 4 am.</p>
+        <div class="form-actions wrap"><button class="btn" id="jobRefresh">↻ Refresh India prices &amp; BGG data</button><button class="btn" id="jobAbroad">🌍 Refresh prices abroad</button><button class="btn" id="jobMirror">⇄ Copy my data to the Google Sheet</button><a class="btn" href="#add" data-nav="add">＋ Add a game</a></div>
+        <p class="muted small" id="jobMsg">India prices refresh every 15 minutes, prices abroad every 6 hours, everything else nightly at 4 am.</p>
         <h3 class="sub">Members</h3><div id="members" class="muted">Loading…</div>`;
       sb.rpc('admin_members').then(({ data, error }) => {
         $('#members').innerHTML = error ? esc(error.message) : `<div class="table-wrap"><table class="data compact"><thead><tr><th>Name</th><th>Username</th><th>Email</th><th>Joined</th><th>Last seen</th><th class="num">Owned</th><th class="num">Wishlist</th><th>Via</th></tr></thead><tbody>
@@ -747,7 +1078,7 @@
       const set = (n, v) => { if (f.elements[n]) f.elements[n].value = v == null ? '' : v; };
       set('name', d.name); set('category', s.category); set('alsoIn', s.alsoIn); set('minP', d.minP); set('maxP', d.maxP);
       set('minT', d.minT); set('maxT', d.maxT); set('age', d.age); set('weight', d.weight); set('genre', s.genre);
-      set('tags', s.tags); set('status', ''); set('interest', ''); set('price', s.price); set('buyLink', s.buyLink); set('bggId', d.id);
+      set('tags', s.tags); set('status', ''); set('interest', ''); set('buyLink', s.buyLink); set('bggId', d.id);
       $('#addPreview').innerHTML = `${d.image || d.thumb ? `<img src="${esc(d.image || d.thumb)}" alt="" referrerpolicy="no-referrer">` : ''}
         <div><b>${esc(d.name)}</b> <span class="muted">${esc(String(d.year || ''))}</span><br>
         <span class="muted">★ ${d.rating || '–'} · rank #${d.rank || '–'} · weight ${d.weight || '–'}</span><br>
@@ -768,7 +1099,7 @@
         name: v.name.trim(), category: v.category, also_in: String(v.alsoIn || '').split(/[,/]/).map(s => s.trim()).filter(s => ['Boards', 'Cards', 'Duels'].includes(s)),
         min_players: n(v.minP), max_players: n(v.maxP), min_time: n(v.minT), max_time: n(v.maxT), age: n(v.age), weight: n(v.weight),
         genre: v.genre || null, tags: String(v.tags || '').split(',').map(s => s.trim()).filter(Boolean),
-        list_price: n(v.price), buy_link: v.buyLink || null, bgg_id: bggId ? +bggId : null }).select().single();
+        buy_link: v.buyLink || null, bgg_id: bggId ? +bggId : null }).select().single();
       if (error) throw new Error(/duplicate/.test(error.message) ? v.name + ' is already in the catalogue' : error.message);
       const d = addDetails && String(addDetails.id) === bggId ? addDetails : null;
       if (d) {
@@ -919,7 +1250,7 @@
   async function onSession(session) {
     S.session = session;
     if (!session) {
-      S.me = null; S.items = {}; applyAuthUI(); renderAll();
+      S.me = null; S.items = {}; S.log = null; applyAuthUI(); renderAll();
       if (pendingView && pendingView !== 'add') openAuth('signin');
       return;
     }
@@ -985,16 +1316,16 @@
   async function signOut(scope) {
     await sb.auth.signOut(scope ? { scope } : undefined);
     toast('Signed out');
-    if (['wishlist', 'shelf', 'add', 'account'].includes(location.hash.slice(1))) go('home');
+    if (['wishlist', 'shelf', 'log', 'add', 'account'].includes(location.hash.slice(1))) go('home');
   }
 
   /* ------------------------------------------------------------ routing + events */
-  const VIEWS = ['home', 'games', 'summary', 'wishlist', 'shelf', 'account', 'add'];
+  const VIEWS = ['home', 'games', 'summary', 'wishlist', 'shelf', 'log', 'account', 'add'];
   let pendingView = null;
   function go(view) {
     if (view === 'buy') view = 'wishlist';
     if (!VIEWS.includes(view)) view = 'home';
-    if (['wishlist', 'shelf', 'account'].includes(view) && !authed()) { if (sb && !S.session) openAuth('signin'); pendingView = view; view = 'home'; }
+    if (['wishlist', 'shelf', 'log', 'account'].includes(view) && !authed()) { if (sb && !S.session) openAuth('signin'); pendingView = view; view = 'home'; }
     if (view === 'add' && !isAdmin()) { pendingView = 'add'; view = 'home'; }
     $$('.view').forEach(v => v.hidden = v.id !== 'view-' + view);
     $$('#tabs a').forEach(a => a.classList.toggle('active', a.dataset.nav === view));
@@ -1007,6 +1338,7 @@
     if (v === 'wishlist') renderWishlist();
     if (v === 'shelf') renderShelf();
     if (v === 'account') renderAccount();
+    if (v === 'log') renderLog();
   }
   function renderAll(keepDetail) {
     if (!S.games.length) return;
@@ -1031,8 +1363,8 @@
     menu.hidden = !show; btn.setAttribute('aria-expanded', String(show));
   }
   function resetFilters() {
-    Object.assign(S.f, { q: '', players: null, time: '', weight: '', mine: '' }); S.f.cats.clear(); S.f.types.clear();
-    ['#q', '#players', '#timeSel', '#weightSel', '#mineSel'].forEach(s => $(s).value = '');
+    Object.assign(S.f, { q: '', players: null, time: '', weight: '', mine: '', origin: '' }); S.f.cats.clear(); S.f.types.clear();
+    ['#q', '#players', '#timeSel', '#weightSel', '#mineSel', '#originSel'].forEach(s => $(s).value = '');
     S.shown = PAGE; renderAll();
   }
 
@@ -1045,6 +1377,7 @@
     $('#timeSel').onchange = e => { S.f.time = e.target.value; refilter(); };
     $('#weightSel').onchange = e => { S.f.weight = e.target.value; refilter(); };
     $('#mineSel').onchange = e => { S.f.mine = e.target.value; refilter(); };
+    $('#originSel').onchange = e => { S.f.origin = e.target.value; refilter(); };
     $('#sortSel').onchange = e => { S.f.sort = e.target.value; refilter(); };
     $('#clearAll').onclick = resetFilters;
     const phone = matchMedia('(max-width: 640px)');
@@ -1070,12 +1403,16 @@
     });
 
     document.addEventListener('click', async e => {
-      const el = e.target.closest('[data-auth],[data-close],[data-heart],[data-quick],[data-qs],[data-plays],[data-share],[data-v],[data-t],[data-g],[data-p],[data-w],[data-q],[data-time],[data-nav],[data-copy],[data-id],#manualAdd,#clearAll2,#resendBtn,#exportAll,#signoutAll,#jobRefresh,#jobMirror');
+      const el = e.target.closest('[data-auth],[data-close],[data-heart],[data-quick],[data-qs],[data-plays],[data-share],[data-v],[data-t],[data-g],[data-p],[data-w],[data-q],[data-time],[data-nav],[data-copy],[data-id],[data-log-new],[data-log-edit],[data-bgg-add],#manualAdd,#clearAll2,#resendBtn,#exportAll,#signoutAll,#jobRefresh,#jobMirror,#jobAbroad');
       if (!el) return;
       const inDetail = !!el.closest('#detail');
       const idOf = (x) => { const v = x.dataset.id || x.dataset.heart; return S.byId[v] ? v : +v; };
       if (el.dataset.auth) { e.preventDefault(); toggleUserMenu(false); openAuth(el.dataset.auth); return; }
       if (el.hasAttribute('data-close')) { el.closest('dialog').close(); return; }
+      if (el.hasAttribute('data-log-new')) { e.preventDefault(); openLogDialog(el.dataset.logNew || ''); return; }
+      if (el.dataset.logEdit) { e.preventDefault(); openLogDialog(null, (S.log || []).find(x => String(x.id) === el.dataset.logEdit)); return; }
+      if (el.dataset.bggAdd) { e.preventDefault(); bggAdd(el); return; }
+      if (el.closest('#logStars')) return;
       if (el.dataset.heart) { e.stopPropagation(); const id = idOf(el); const g = S.byId[id]; if (onShelf(g)) { openGame(g.name); return; } saveMine(id, onWishlist(g) ? { status: null, interest: null } : { status: 'Wishlist' }, { toast: onWishlist(g) ? `Removed ${g.name} from your wishlist` : `♥ ${g.name} added to your wishlist` }); return; }
       if (el.dataset.qs) { setQuickStatus(idOf(el), el.dataset.qs); return; }
       if (el.dataset.quick) { e.stopPropagation(); const id = idOf(el), g = S.byId[id]; if (el.dataset.quick === 'remove') saveMine(id, { status: null, interest: null }, { toast: `Removed ${g.name}` }); else saveMine(id, { status: el.dataset.quick, interest: null }, { toast: `🎉 ${g.name} moved to your shelf` }); return; }
@@ -1086,9 +1423,13 @@
       if (el.id === 'resendBtn') { const { error } = await sb.auth.resend({ type: 'signup', email: el.dataset.email, options: { emailRedirectTo: SITE_URL } }); $('#resendMsg').textContent = error ? friendly(error) : 'Sent again ✓'; $('#resendMsg').className = 'auth-msg' + (error ? '' : ' ok'); return; }
       if (el.id === 'exportAll') { exportShelf(); return; }
       if (el.id === 'signoutAll') { signOut('global'); return; }
-      if (el.id === 'jobRefresh' || el.id === 'jobMirror') {
-        el.disabled = true; $('#jobMsg').textContent = el.id === 'jobRefresh' ? 'Refreshing prices and BGG data. This takes a minute or two…' : 'Copying to the sheet…';
-        try { const r = await jobs(el.id === 'jobRefresh' ? 'refresh' : 'mirror'); $('#jobMsg').textContent = 'Done ✓' + (r && r.rows ? ` (${r.rows} rows)` : ''); if (el.id === 'jobRefresh') loadCatalog(true); }
+      if (el.id === 'jobRefresh' || el.id === 'jobMirror' || el.id === 'jobAbroad') {
+        el.disabled = true; $('#jobMsg').textContent = el.id === 'jobMirror' ? 'Copying to the sheet…' : 'Refreshing. This takes a minute or two…';
+        try {
+          const r = await jobs(el.id === 'jobRefresh' ? 'refresh' : el.id === 'jobAbroad' ? 'abroad' : 'mirror');
+          $('#jobMsg').textContent = 'Done ✓ ' + (r && r.rows ? `(${r.rows} rows)` : r && r.india ? `(${r.india.listings || 0} listings, ${r.india.changed || 0} changes, ${r.india.newGames || 0} new games)` : r && r.abroad ? `(${r.abroad.checked} games checked)` : '');
+          if (el.id !== 'jobMirror') loadCatalog(true);
+        }
         catch (err) { $('#jobMsg').textContent = err.message; }
         el.disabled = false; return;
       }
@@ -1185,6 +1526,32 @@
     });
     document.addEventListener('focusin', e => { if (e.target.name === 'username' && e.target.closest('#accForm') && !e.target._w) { e.target._w = 1; watchUsername(e.target, $('#accHint'), S.me.username); } });
 
+    $('#logForm').addEventListener('submit', submitLog);
+    $('#logStars').addEventListener('click', e => { const b = e.target.closest('button[data-v]'); if (!b) return; const v = +b.dataset.v, cur = +$('#logForm').elements.rating.value || 0; setLogStars(cur === v ? null : v); });
+    $$('[data-lstep]').forEach(b => b.addEventListener('click', () => { const i = $('#logForm').elements.plays; i.value = Math.max(-20, Math.min(20, (+i.value || 0) + +b.dataset.lstep)); }));
+    $('#logDelete').onclick = async () => {
+      if (!logEditing || !confirm('Delete this log entry? Your shelf stays as it is.')) return;
+      const { error } = await sb.from('user_log').delete().eq('id', logEditing.id);
+      if (error) { $('#logMsg').textContent = error.message; return; }
+      $('#logDlg').close(); toast('Entry deleted'); await loadLog(); renderAll(true);
+    };
+    $('#logDlg').addEventListener('click', e => { if (e.target === $('#logDlg')) $('#logDlg').close(); });
+    $$('#logTabs button').forEach(b => b.onclick = () => { S.logKind = b.dataset.lk; renderLog(); });
+    $('#logQ').addEventListener('input', () => renderLog());
+    document.addEventListener('submit', async e => {
+      if (e.target.id !== 'bggImportForm') return;
+      e.preventDefault();
+      const f = e.target, btn = f.querySelector('button[type=submit]');
+      btn.disabled = true; $('#impMsg').textContent = 'Asking BoardGameGeek for your collection…';
+      try {
+        const r = await jobs('bggImport', { username: f.elements.username.value.trim() });
+        $('#impMsg').textContent = r.note || `Done ✓ ${r.imported} games imported${r.added ? `, ${r.added} new to the site` : ''}.`;
+        await Promise.all([loadCatalog(true), loadItems()]);
+        renderAll();
+      } catch (err) { $('#impMsg').textContent = err.message; }
+      btn.disabled = false;
+    });
+
     $('#addGo').onclick = addSearch;
     $('#addQ').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addSearch(); } });
     $('#addForm').addEventListener('submit', addSave);
@@ -1202,11 +1569,13 @@
   if (authError) history.replaceState(null, '', location.pathname + '#home');
   const h = authError ? 'home' : hash0;
   safe('wire', wire);
-  pendingView = ['wishlist', 'shelf', 'account', 'add', 'buy'].includes(h) ? (h === 'buy' ? 'wishlist' : h) : null;
+  pendingView = ['wishlist', 'shelf', 'log', 'account', 'add', 'buy'].includes(h) ? (h === 'buy' ? 'wishlist' : h) : null;
   safe('route', () => go(['games', 'summary'].includes(h) ? h : 'home'));
   if (h.startsWith('game=')) history.replaceState(null, '', '#' + h);
   safe('catalog', () => loadCatalog().catch(e => { console.error(e); toast('Could not load games. Refresh the page.', true); }));
   safe('art', loadArt);
+  safe('live', listenLive);
+  safe('moves', loadMoves);
   if (authError) setTimeout(() => toast(authError, true), 300);
   if (sb) {
     applyAuthUI();

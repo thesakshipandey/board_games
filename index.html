@@ -27,6 +27,7 @@
       <a href="#summary" data-nav="summary">Summary</a>
       <a href="#wishlist" data-nav="wishlist" class="auth-only">Wishlist <span class="count-badge" id="navWish"></span></a>
       <a href="#shelf" data-nav="shelf" class="auth-only">My shelf <span class="count-badge" id="navShelf"></span></a>
+      <a href="#log" data-nav="log" class="auth-only">Log</a>
       <a href="#add" data-nav="add" class="admin-only">＋ Add</a>
     </nav>
     <div class="who">
@@ -46,6 +47,7 @@
           <nav class="um-links">
             <a href="#shelf" data-nav="shelf" role="menuitem">My shelf</a>
             <a href="#wishlist" data-nav="wishlist" role="menuitem">Wishlist &amp; buy list</a>
+            <a href="#log" data-nav="log" role="menuitem">My log</a>
             <a href="#account" data-nav="account" role="menuitem">Account settings</a>
             <a href="#add" data-nav="add" role="menuitem" class="admin-only">Add a game</a>
           </nav>
@@ -61,7 +63,7 @@
       <div class="hero">
         <p class="eyebrow" id="heroEyebrow">Board · Card · Duel games</p>
         <h1 id="heroTitle">Every game we play,<br>own, or want next</h1>
-        <p class="lede">Search by player count and type of game, with BoardGameGeek details and live prices from Indian stores.</p>
+        <p class="lede">Every game sold in India, live prices from Indian stores and abroad, BoardGameGeek details, and your own shelf.</p>
         <form class="searchbar" id="homeSearch" role="search">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           <input id="hq" type="search" placeholder="Search games, mechanics, designers" autocomplete="off" aria-label="Search">
@@ -73,6 +75,7 @@
           <button type="submit" class="gloss">Search</button>
         </form>
         <div id="miniSummary" class="mini-summary"></div>
+        <div id="liveLine" class="live-line" hidden></div>
         <div class="showcase" id="showcase" aria-label="Top ranked games"></div>
       </div>
       <div id="homeRows"></div>
@@ -81,7 +84,7 @@
     <!-- GAMES -->
     <section id="view-games" class="view" hidden>
       <header class="page-head">
-        <div><h1 class="page-title">All games</h1><p class="page-sub" id="gamesSub">The full catalogue, with BGG details and Indian prices.</p></div>
+        <div><h1 class="page-title">All games</h1><p class="page-sub" id="gamesSub">Every game sold in India plus the curated list, with BGG details and live prices.</p></div>
       </header>
       <div class="controls" id="controls">
         <div class="searchbar small">
@@ -95,6 +98,9 @@
         </div>
         <div class="filter-row">
           <div class="chips" id="catChips"></div>
+          <select id="originSel" aria-label="Which games">
+            <option value="">All games</option><option value="list">Curated list</option><option value="instock">In stock in India</option><option value="india">Sold in India (any)</option><option value="bgg">Added from BGG</option>
+          </select>
           <select id="timeSel" aria-label="Play time">
             <option value="">Any length</option><option value="20">≤ 20 min</option><option value="45">≤ 45 min</option>
             <option value="90">≤ 90 min</option><option value="999">Long (90+)</option>
@@ -121,6 +127,7 @@
       </div>
       <div id="grid" class="grid"></div>
       <div class="more-wrap"><button id="moreBtn" class="btn" hidden>Show more</button></div>
+      <section id="bggAll" class="bgg-all" hidden></section>
     </section>
 
     <!-- SUMMARY -->
@@ -134,7 +141,7 @@
     <!-- WISHLIST -->
     <section id="view-wishlist" class="view" hidden>
       <header class="page-head">
-        <div><h1 class="page-title">Wishlist</h1><p class="page-sub">Your buy list in priority order, with the best in-stock price in India.</p></div>
+        <div><h1 class="page-title">Wishlist</h1><p class="page-sub">Your buy list in priority order, with the best in-stock price in India (live) and the cheapest abroad.</p></div>
         <div class="page-actions"><button class="btn" data-nav="games">Browse games</button></div>
       </header>
       <div id="wishTotals" class="tiles"></div>
@@ -153,7 +160,7 @@
       <div id="shelfTotals" class="tiles"></div>
       <div class="toolbar">
         <div class="seg" id="shelfTabs" role="tablist">
-          <button data-st="all" class="on">All</button><button data-st="Owned">Owned</button><button data-st="On the way">On the way</button><button data-st="DIY">DIY</button>
+          <button data-st="all" class="on">All</button><button data-st="Owned">Owned</button><button data-st="On the way">On the way</button><button data-st="DIY">DIY</button><button data-st="sleeves">Sleeves</button>
         </div>
         <input id="shelfQ" class="field" type="search" placeholder="Filter my shelf" aria-label="Filter my shelf">
         <select id="shelfSort" aria-label="Sort shelf">
@@ -161,6 +168,22 @@
         </select>
       </div>
       <div id="shelfList"></div>
+    </section>
+
+    <!-- LOG -->
+    <section id="view-log" class="view" hidden>
+      <header class="page-head">
+        <div><h1 class="page-title">My log</h1><p class="page-sub">Ratings, plays, purchases and notes over time. Changes you make on a game's page are logged automatically; dates are optional.</p></div>
+        <div class="page-actions"><button class="btn primary" data-log-new>＋ Log an update</button></div>
+      </header>
+      <div id="logTotals" class="tiles"></div>
+      <div class="toolbar">
+        <div class="seg" id="logTabs" role="tablist">
+          <button data-lk="all" class="on">Everything</button><button data-lk="rating">Ratings</button><button data-lk="plays">Plays</button><button data-lk="status">Shelf</button><button data-lk="note">Notes</button>
+        </div>
+        <input id="logQ" class="field" type="search" placeholder="Filter by game" aria-label="Filter log by game">
+      </div>
+      <div id="logList"></div>
     </section>
 
     <!-- ACCOUNT -->
@@ -171,6 +194,7 @@
       <div class="account-grid">
         <div class="card" id="accProfile"></div>
         <div class="card" id="accSecurity"></div>
+        <div class="card" id="accImport"></div>
         <div class="card admin-only" id="accAdmin"></div>
       </div>
     </section>
@@ -202,7 +226,6 @@
           <label class="wide">Tags<input name="tags" placeholder="Comma separated"></label>
           <label>My status<select name="status"><option value="">Not on my shelf</option><option>Wishlist</option><option>On the way</option><option>Owned</option><option>DIY</option></select></label>
           <label>Priority<select name="interest"><option value="">—</option><option>Really want</option><option>Normal</option><option>Maybe</option></select></label>
-          <label>List price ₹<input name="price" type="number" min="0"></label>
           <label class="wide">Buy link<input name="buyLink" type="url"></label>
           <label>BGG id<input name="bggId" inputmode="numeric"></label>
         </div>
@@ -282,12 +305,30 @@
       <p class="auth-msg" id="pwMsg" role="status"></p>
     </form>
   </dialog>
+  <!-- log an update -->
+  <dialog id="logDlg" class="small-dlg" aria-labelledby="logTitle">
+    <form id="logForm">
+      <h2 id="logTitle">Log an update</h2>
+      <p class="muted small">Fill in only what changed. Rating, plays and shelf status also update the game on your shelf.</p>
+      <label>Game<input name="game" list="gameNames" required autocomplete="off" placeholder="Start typing a game"></label>
+      <datalist id="gameNames"></datalist>
+      <div class="form-grid two">
+        <label>Date <span class="opt">optional</span><input name="date" type="date"></label>
+        <label>Plays to add<span class="plays big"><button type="button" class="icon-btn" data-lstep="-1" aria-label="One less">−</button><input name="plays" type="number" min="-20" max="20" value="0"><button type="button" class="icon-btn" data-lstep="1" aria-label="One more">+</button></span></label>
+      </div>
+      <label class="rate">Rating <span class="opt">optional</span><div class="stars" id="logStars"></div><input name="rating" type="hidden"></label>
+      <label>Shelf status <span class="opt">optional</span><select name="status"><option value="">No change</option><option>Wishlist</option><option>On the way</option><option>Owned</option><option>DIY</option><option value="Removed">Removed from shelf</option></select></label>
+      <label>Note <span class="opt">optional</span><textarea name="note" maxlength="2000" placeholder="Who played, who won, first impressions, house rules…"></textarea></label>
+      <div class="form-actions"><button type="submit" class="btn primary">Save to log</button><button type="button" class="btn ghost" data-close>Cancel</button><button type="button" class="btn ghost danger-txt" id="logDelete" hidden>Delete entry</button></div>
+      <p class="auth-msg" id="logMsg" role="status"></p>
+    </form>
+  </dialog>
   <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
 
   <footer class="foot">
-    <span class="credits"><a class="bggbadge" href="https://boardgamegeek.com" target="_blank" rel="noopener" title="Powered by BoardGameGeek"><img src="assets/powered-by-bgg.svg" alt="Powered by BGG"></a><span>Game data from <a href="https://boardgamegeek.com" target="_blank" rel="noopener">BoardGameGeek</a></span><span class="sep" aria-hidden="true">·</span><span>India prices via <a href="https://www.bgfindertool.com/" target="_blank" rel="noopener">BGFinder</a></span></span>
+    <span class="credits"><a class="bggbadge" href="https://boardgamegeek.com" target="_blank" rel="noopener" title="Powered by BoardGameGeek"><img src="assets/powered-by-bgg.svg" alt="Powered by BGG"></a><span>Game data from <a href="https://boardgamegeek.com" target="_blank" rel="noopener">BoardGameGeek</a></span><span class="sep" aria-hidden="true">·</span><span>India prices via <a href="https://www.bgfindertool.com/" target="_blank" rel="noopener">BGFinder</a></span><span class="sep" aria-hidden="true">·</span><span>Prices abroad via <a href="https://boardgameprices.co.uk/" target="_blank" rel="noopener">BoardGamePrices.co.uk</a></span><span class="sep" aria-hidden="true">·</span><span>Sleeve sizes via <a href="https://sleevekings.com/" target="_blank" rel="noopener">Sleeve Kings</a></span></span>
     <span class="love">Made with <span class="heart" aria-label="love">♥</span> by Sakshi · © <span id="year">2026</span> Sakshi Pandey</span>
-    <span id="dataStamp" class="muted"></span>
+    <span id="dataStamp" class="muted"><span class="live-dot" id="liveDot" hidden></span><span id="dataStampText"></span></span>
   </footer>
 
   <script src="assets/app.js?v=dev"></script>

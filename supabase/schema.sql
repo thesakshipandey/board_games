@@ -312,34 +312,6 @@ drop policy if exists "user_games: own rows only" on public.user_games;
 create policy "user_games: own rows only" on public.user_games for all to authenticated
   using (user_id = auth.uid()) with check (user_id = auth.uid());
 
--- ------------------------------------------------------------------ the public catalogue in one call
-create or replace function public.catalog() returns json
-language sql stable set search_path = public as $$
-  select json_build_object(
-    'games', coalesce((select json_agg(x order by lower(x.name)) from (
-      select g.id, g.name, g.category, g.also_in as "alsoIn",
-             g.min_players as "minP", g.max_players as "maxP", g.min_time as "minT", g.max_time as "maxT", g.age,
-             coalesce(g.weight, b.weight) as weight, g.genre, g.tags, g.list_price as price, g.buy_link as "buyLink",
-             g.bgg_id as "bggId", case when g.bgg_id is not null then 'https://boardgamegeek.com/boardgame/' || g.bgg_id end as "bggLink",
-             b.year, b.image, b.thumb, b.rating as "bggRating", b.rank as "bggRank", b.best_players as "bestPlayers",
-             b.mechanics, b.categories as "bggCategories", b.designers,
-             case when char_length(b.description) > 900 then regexp_replace(left(b.description, 900), '[\s,;:.]+\S*$', '') else b.description end as description,
-             coalesce(char_length(b.description) > 900, false) as "descriptionCut",
-             coalesce((select json_agg(json_build_object('listing', o.listing, 'store', o.store, 'price', o.price, 'status', o.status, 'url', o.url) order by o.price nulls last)
-                       from public.offers o where o.bgg_id = g.bgg_id), '[]') as offers,
-             coalesce((select json_agg(json_build_object('type', e.type, 'name', e.name, 'bgg', e.bgg_link, 'price', e.price, 'store', e.store, 'buy', e.buy_link, 'note', e.note) order by e.sort, e.id)
-                       from public.extras e where e.game_id = g.id), '[]') as extras,
-             coalesce((select json_agg(json_build_object('store', f.store, 'listing', f.listing, 'price', f.price, 'inStock', f.in_stock, 'status', f.status, 'url', f.url, 'note', f.note) order by f.price nulls last)
-                       from public.fakes f where f.game_id = g.id), '[]') as fakes
-      from public.games g left join public.bgg b on b.bgg_id = g.bgg_id) x), '[]'),
-    'stores', coalesce((select json_agg(json_build_object('name', name, 'url', url, 'search', search_url) order by sort, name) from public.stores where kind = 'india'), '[]'),
-    'counterfeit', coalesce((select json_agg(json_build_object('name', name, 'url', url, 'search', search_url) order by sort, name) from public.stores where kind = 'counterfeit'), '[]'),
-    'pricesUpdated', (select max(updated_at) from public.offers),
-    'bggUpdated', (select max(updated_at) from public.bgg),
-    'built', now()
-  );
-$$;
-grant execute on function public.catalog() to anon, authenticated;
 grant execute on function public.username_available(text) to anon, authenticated;
 grant execute on function public.is_admin() to anon, authenticated;
 
@@ -356,3 +328,336 @@ language sql stable security definer set search_path = public as $$
   group by p.id order by p.created_at;
 $$;
 grant execute on function public.admin_members() to authenticated;
+
+-- =====================================================================================
+-- v2 (Dec 2026): every BGFinder game, live India prices with history, prices abroad,
+-- card sleeves, the whole ranked BGG list, and a personal update log.
+-- =====================================================================================
+
+-- Where a game came from: 'list' = the owner's own list, 'india' = sold in India (BGFinder),
+-- 'bgg' = added from BoardGameGeek by a member or a BGG collection import.
+alter table public.games add column if not exists origin text not null default 'list';
+do $$ begin
+  alter table public.games add constraint games_origin_check check (origin in ('list', 'india', 'bgg'));
+exception when duplicate_object then null; end $$;
+
+-- Stores abroad (search links, grouped by country)
+alter table public.stores add column if not exists country text;
+alter table public.stores add column if not exists note text;
+alter table public.stores drop constraint if exists stores_kind_check;
+alter table public.stores add constraint stores_kind_check check (kind in ('india', 'counterfeit', 'abroad'));
+insert into public.stores (name, url, search_url, kind, country, note, sort) values
+  ('Zatu', 'https://www.board-game.co.uk/', 'https://www.board-game.co.uk/search/?q={q}', 'abroad', 'United Kingdom', null, 1),
+  ('Magic Madhouse', 'https://magicmadhouse.co.uk/', 'https://magicmadhouse.co.uk/search?q={q}', 'abroad', 'United Kingdom', null, 2),
+  ('Wayland Games', 'https://www.waylandgames.co.uk/', 'https://www.waylandgames.co.uk/search?q={q}', 'abroad', 'United Kingdom', null, 3),
+  ('Thirsty Meeples', 'https://www.thirstymeeples.co.uk/', 'https://www.thirstymeeples.co.uk/search?q={q}', 'abroad', 'United Kingdom', null, 4),
+  ('Chaos Cards', 'https://www.chaoscards.co.uk/', 'https://www.chaoscards.co.uk/search?q={q}', 'abroad', 'United Kingdom', 'English editions only', 5),
+  ('Miniature Market', 'https://www.miniaturemarket.com/', 'https://www.miniaturemarket.com/searchresults/?q={q}', 'abroad', 'United States', null, 11),
+  ('Game Nerdz', 'https://www.gamenerdz.com/', 'https://www.gamenerdz.com/search.php?search_query={q}', 'abroad', 'United States', null, 12),
+  ('CoolStuffInc', 'https://www.coolstuffinc.com/', 'https://www.coolstuffinc.com/main_search.php?pa=searchOnName&q={q}', 'abroad', 'United States', null, 13),
+  ('Boardlandia', 'https://boardlandia.com/', 'https://boardlandia.com/search?q={q}', 'abroad', 'United States', null, 14),
+  ('House Rules Games', 'https://houserulesgames.com/', 'https://houserulesgames.com/search?q={q}', 'abroad', 'United States', null, 15),
+  ('401 Games', 'https://store.401games.ca/', 'https://store.401games.ca/pages/search-results?q={q}', 'abroad', 'Canada', null, 21),
+  ('FantasyWelt', 'https://www.fantasywelt.de/', 'https://www.fantasywelt.de/navi.php?qs={q}', 'abroad', 'Germany', null, 31),
+  ('Philibert', 'https://www.philibertnet.com/en/', 'https://www.philibertnet.com/en/search?search_query={q}', 'abroad', 'France', null, 41)
+on conflict (name) do update set url = excluded.url, search_url = excluded.search_url, kind = excluded.kind,
+  country = excluded.country, note = excluded.note, sort = excluded.sort;
+
+-- Live India listings: history of every change BGFinder shows us.
+alter table public.offers add column if not exists first_seen timestamptz not null default now();
+alter table public.offers add column if not exists prev_price int;
+alter table public.offers add column if not exists changed_at timestamptz;
+create index if not exists offers_store_url_idx on public.offers (store, url);
+
+create table if not exists public.price_changes (
+  id bigint generated always as identity primary key,
+  bgg_id bigint not null,
+  name text, store text, listing text, url text,
+  old_price int, new_price int, old_status text, new_status text,
+  kind text not null check (kind in ('new', 'price', 'stock', 'gone')),
+  at timestamptz not null default now()
+);
+create index if not exists price_changes_at_idx on public.price_changes (at desc);
+create index if not exists price_changes_bgg_idx on public.price_changes (bgg_id, at desc);
+
+-- One row the website listens to (Supabase Realtime): when it changes, open pages refresh their prices.
+create table if not exists public.site_meta (
+  id int primary key default 1 check (id = 1),
+  prices_checked timestamptz,
+  prices_changed timestamptz,
+  last_changes int not null default 0,
+  abroad_updated timestamptz,
+  sleeves_updated timestamptz,
+  catalog_changed timestamptz
+);
+insert into public.site_meta (id) values (1) on conflict do nothing;
+do $$ begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'site_meta') then
+    alter publication supabase_realtime add table public.site_meta;
+  end if;
+end $$;
+
+-- Prices abroad, from the BoardGamePrices.co.uk API (by BGG id, in rupees, product price without shipping).
+create table if not exists public.abroad (
+  bgg_id bigint not null,
+  country text not null,             -- ISO code: GB, US, CA, DE, FR, ...
+  price int,                          -- cheapest English edition, ₹, without shipping
+  shipping int,                       -- ₹ shipping on that offer (to the UK for Europe, to the US for America)
+  stock text,                         -- Y in stock, P pre-order, N out, ? unknown
+  offers int,                         -- how many offers in that country
+  link text,                          -- BoardGamePrices price list for the game
+  updated_at timestamptz not null default now(),
+  primary key (bgg_id, country)
+);
+
+-- Card sleeves (Sleeve Kings' public sleeve list, matched on the game name).
+create table if not exists public.sleeves (
+  id bigint generated always as identity primary key,
+  game_id bigint not null references public.games on delete cascade,
+  cards int,
+  width numeric(5, 1),
+  height numeric(5, 1),
+  label text,
+  source text not null default 'sleevekings'
+);
+create index if not exists sleeves_game_idx on public.sleeves (game_id);
+
+-- Every ranked game on BoardGameGeek (daily public ranks file), for "search all of BGG".
+create table if not exists public.bgg_ranked (
+  bgg_id bigint primary key,
+  name text not null,
+  year int,
+  rank int,
+  rating numeric(4, 2),
+  voters int,
+  thumb text
+);
+create index if not exists bgg_ranked_rank_idx on public.bgg_ranked (rank);
+
+-- Personal log: ratings, plays, status and notes over time. The date is optional.
+create table if not exists public.user_log (
+  id bigint generated always as identity primary key,
+  user_id uuid not null default auth.uid() references auth.users on delete cascade,
+  game_id bigint not null references public.games on delete cascade,
+  happened_on date,
+  rating numeric(3, 1) check (rating between 0 and 10),
+  rating_from numeric(3, 1),
+  plays int check (plays between -100 and 100),
+  status text check (status in ('Wishlist', 'On the way', 'Owned', 'DIY', 'Removed')),
+  interest text check (interest in ('Really want', 'Normal', 'Maybe', 'None')),
+  note text check (char_length(note) <= 2000),
+  auto boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists user_log_user_idx on public.user_log (user_id, created_at desc);
+create index if not exists user_log_game_idx on public.user_log (game_id);
+
+-- Changes made on a game's page are logged automatically (merged if within 15 minutes).
+-- Server jobs and imports (no signed-in user) are not logged.
+create or replace function public.user_games_log() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare
+  upd boolean := tg_op = 'UPDATE';
+  d_rating boolean := new.rating is distinct from (case when upd then old.rating end);
+  d_plays int := coalesce(new.plays, 0) - coalesce(case when upd then old.plays end, 0);
+  d_status boolean := new.status is distinct from (case when upd then old.status end);
+  d_interest boolean := new.interest is distinct from (case when upd then old.interest end);
+  prev public.user_log;
+begin
+  if coalesce(current_setting('shelf.skip_log', true), '') = 'on' then return new; end if;
+  if auth.uid() is null or auth.uid() <> new.user_id then return new; end if;
+  if not (d_rating or d_plays <> 0 or d_status or d_interest) then return new; end if;
+  select * into prev from public.user_log
+   where user_id = new.user_id and game_id = new.game_id and auto and created_at > now() - interval '15 minutes'
+   order by created_at desc limit 1;
+  if prev.id is not null then
+    update public.user_log set
+      rating = case when d_rating then new.rating else rating end,
+      rating_from = case when d_rating and prev.rating is null and upd then old.rating else rating_from end,
+      plays = nullif(coalesce(plays, 0) + d_plays, 0),
+      status = case when d_status then coalesce(new.status, 'Removed') else status end,
+      interest = case when d_interest then coalesce(new.interest, 'None') else interest end,
+      updated_at = now()
+    where id = prev.id;
+  else
+    insert into public.user_log (user_id, game_id, rating, rating_from, plays, status, interest, auto)
+    values (new.user_id, new.game_id,
+            case when d_rating then new.rating end, case when d_rating and upd then old.rating end,
+            nullif(d_plays, 0),
+            case when d_status then coalesce(new.status, 'Removed') end,
+            case when d_interest then coalesce(new.interest, 'None') end, true);
+  end if;
+  return new;
+end $$;
+drop trigger if exists user_games_log on public.user_games;
+create trigger user_games_log after insert or update on public.user_games for each row execute function public.user_games_log();
+
+-- A log entry written by hand (date optional). Rating / plays / status also update the shelf.
+create or replace function public.log_update(p_game bigint, p_date date default null, p_rating numeric default null,
+  p_plays int default 0, p_status text default null, p_note text default null) returns json
+language plpgsql set search_path = public as $$
+declare
+  uid uuid := auth.uid();
+  cur public.user_games;
+  e public.user_log;
+begin
+  if uid is null then raise exception 'Sign in first'; end if;
+  select * into cur from public.user_games where user_id = uid and game_id = p_game;
+  insert into public.user_log (user_id, game_id, happened_on, rating, rating_from, plays, status, note, auto)
+  values (uid, p_game, p_date, p_rating, case when p_rating is not null then cur.rating end,
+          nullif(coalesce(p_plays, 0), 0), p_status, nullif(trim(p_note), ''), false)
+  returning * into e;
+  if p_rating is not null or coalesce(p_plays, 0) <> 0 or p_status is not null then
+    perform set_config('shelf.skip_log', 'on', true);
+    insert into public.user_games (user_id, game_id, status, rating, plays)
+    values (uid, p_game, case when p_status = 'Removed' then null else p_status end, p_rating, greatest(0, coalesce(p_plays, 0)))
+    on conflict (user_id, game_id) do update set
+      status = case when p_status = 'Removed' then null else coalesce(p_status, public.user_games.status) end,
+      rating = coalesce(p_rating, public.user_games.rating),
+      plays = greatest(0, public.user_games.plays + coalesce(p_plays, 0));
+    perform set_config('shelf.skip_log', 'off', true);
+  end if;
+  return row_to_json(e);
+end $$;
+
+-- Server only: replace the India listings with a fresh BGFinder scrape, recording what changed.
+create or replace function public.ingest_offers(p_rows jsonb) returns json
+language plpgsql set search_path = public as $$
+declare
+  had boolean := exists (select 1 from public.offers);
+  n_total int; n_changed int := 0; n_gone int := 0;
+begin
+  create temp table _in on commit drop as
+    select distinct on (x.store, x.url) x.*
+    from jsonb_to_recordset(p_rows) as x(bgg_id bigint, bgf_name text, store text, listing text, price int, status text, url text)
+    where x.bgg_id is not null and x.url is not null
+    order by x.store, x.url, x.price nulls last;
+  select count(*) into n_total from _in;
+  if n_total < 100 then raise exception 'BGFinder returned only % listings; keeping the old ones', n_total; end if;
+
+  -- old duplicates (from before listings were keyed on store + url)
+  delete from public.offers o using public.offers o2
+   where o.store is not distinct from o2.store and o.url = o2.url and o.id > o2.id;
+
+  if had then
+    insert into public.price_changes (bgg_id, name, store, listing, url, old_price, new_price, old_status, new_status, kind)
+    select i.bgg_id, i.bgf_name, i.store, i.listing, i.url, o.price, i.price, o.status, i.status,
+           case when o.id is null then 'new' when o.price is distinct from i.price then 'price' else 'stock' end
+    from _in i left join public.offers o on o.store is not distinct from i.store and o.url = i.url
+    where o.id is null or o.price is distinct from i.price or o.status is distinct from i.status;
+    get diagnostics n_changed = row_count;
+    insert into public.price_changes (bgg_id, name, store, listing, url, old_price, new_price, old_status, new_status, kind)
+    select o.bgg_id, o.bgf_name, o.store, o.listing, o.url, o.price, null, o.status, null, 'gone'
+    from public.offers o
+    where not exists (select 1 from _in i where i.store is not distinct from o.store and i.url = o.url);
+    get diagnostics n_gone = row_count;
+  end if;
+
+  delete from public.offers o where not exists (select 1 from _in i where i.store is not distinct from o.store and i.url = o.url);
+  update public.offers o set
+    bgg_id = i.bgg_id, bgf_name = i.bgf_name, listing = i.listing,
+    prev_price = case when o.price is distinct from i.price then o.price else o.prev_price end,
+    changed_at = case when o.price is distinct from i.price or o.status is distinct from i.status then now() else o.changed_at end,
+    price = i.price, status = i.status, updated_at = now()
+  from _in i where i.store is not distinct from o.store and i.url = o.url;
+  insert into public.offers (bgg_id, bgf_name, store, listing, price, status, url, first_seen, changed_at, updated_at)
+  select i.bgg_id, i.bgf_name, i.store, i.listing, i.price, i.status, i.url, now(), case when had then now() end, now()
+  from _in i where not exists (select 1 from public.offers o where o.store is not distinct from i.store and o.url = i.url);
+
+  delete from public.price_changes where at < now() - interval '120 days';
+  update public.site_meta set prices_checked = now(), last_changes = n_changed + n_gone,
+         prices_changed = case when n_changed + n_gone > 0 then now() else prices_changed end
+   where id = 1;
+  return json_build_object('listings', n_total, 'changed', n_changed, 'gone', n_gone);
+end $$;
+
+-- Search every ranked BoardGameGeek game by name.
+create or replace function public.search_bgg(q text) returns table (
+  bgg_id bigint, name text, year int, rank int, rating numeric, thumb text, game_id bigint)
+language sql stable set search_path = public as $$
+  with t as (select trim(q) as q)
+  select r.bgg_id, r.name, r.year, r.rank, r.rating, r.thumb,
+         (select g.id from public.games g where g.bgg_id = r.bgg_id order by g.id limit 1)
+  from public.bgg_ranked r, t
+  where char_length(t.q) >= 2
+    and r.name ilike '%' || replace(replace(replace(t.q, '\', '\\'), '%', '\%'), '_', '\_') || '%'
+  order by (lower(r.name) = lower(t.q)) desc, (lower(r.name) like replace(replace(replace(lower(t.q), '\', '\\'), '%', '\%'), '_', '\_') || '%') desc,
+           r.rank nulls last
+  limit 30;
+$$;
+
+-- ------------------------------------------------------------------ v2 security
+alter table public.price_changes enable row level security;
+alter table public.site_meta enable row level security;
+alter table public.abroad enable row level security;
+alter table public.sleeves enable row level security;
+alter table public.bgg_ranked enable row level security;
+alter table public.user_log enable row level security;
+
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+grant usage on all sequences in schema public to authenticated;
+grant select on public.price_changes, public.site_meta, public.abroad, public.sleeves, public.bgg_ranked to anon, authenticated;
+grant insert, update, delete on public.sleeves to authenticated;
+grant select, insert, update, delete on public.user_log to authenticated;
+
+do $$
+declare t text;
+begin
+  foreach t in array array['price_changes', 'site_meta', 'abroad', 'sleeves', 'bgg_ranked'] loop
+    execute format('drop policy if exists "%1$s: anyone can read" on public.%1$I', t);
+    execute format('create policy "%1$s: anyone can read" on public.%1$I for select to anon, authenticated using (true)', t);
+  end loop;
+end $$;
+drop policy if exists "sleeves: owner can write" on public.sleeves;
+create policy "sleeves: owner can write" on public.sleeves for all to authenticated using (public.is_admin()) with check (public.is_admin());
+drop policy if exists "user_log: own rows only" on public.user_log;
+create policy "user_log: own rows only" on public.user_log for all to authenticated
+  using (user_id = auth.uid()) with check (user_id = auth.uid());
+
+-- ------------------------------------------------------------------ the public catalogue in one call
+-- Descriptions are fetched when a game is opened (keeps this small now that every Indian listing is in).
+drop function if exists public.catalog();
+create function public.catalog() returns json
+language sql stable set search_path = public as $$
+  select json_build_object(
+    'games', coalesce((select json_agg(x order by lower(x.name)) from (
+      select g.id, g.name, g.category, g.also_in as "alsoIn", g.origin,
+             g.min_players as "minP", g.max_players as "maxP", g.min_time as "minT", g.max_time as "maxT", g.age,
+             coalesce(g.weight, b.weight) as weight, g.genre, g.tags, g.buy_link as "buyLink",
+             g.bgg_id as "bggId", case when g.bgg_id is not null then 'https://boardgamegeek.com/boardgame/' || g.bgg_id end as "bggLink",
+             b.year, b.image, b.thumb, b.rating as "bggRating", b.rank as "bggRank", b.best_players as "bestPlayers",
+             b.mechanics, b.categories as "bggCategories", b.designers,
+             coalesce(char_length(b.description) > 0, false) as "hasDesc",
+             coalesce((select json_agg(json_build_object('listing', o.listing, 'store', o.store, 'price', o.price, 'status', o.status, 'url', o.url,
+                                                         'prev', o.prev_price, 'changed', o.changed_at, 'since', o.first_seen) order by o.price nulls last)
+                       from public.offers o where o.bgg_id = g.bgg_id), '[]') as offers,
+             coalesce((select json_agg(json_build_object('c', a.country, 'price', a.price, 'ship', a.shipping, 'stock', a.stock, 'n', a.offers, 'link', a.link) order by a.price nulls last)
+                       from public.abroad a where a.bgg_id = g.bgg_id), '[]') as abroad,
+             coalesce((select json_agg(json_build_object('cards', s.cards, 'w', s.width, 'h', s.height, 'label', s.label) order by s.cards desc nulls last)
+                       from public.sleeves s where s.game_id = g.id), '[]') as sleeves,
+             coalesce((select json_agg(json_build_object('type', e.type, 'name', e.name, 'bgg', e.bgg_link, 'price', e.price, 'store', e.store, 'buy', e.buy_link, 'note', e.note) order by e.sort, e.id)
+                       from public.extras e where e.game_id = g.id), '[]') as extras,
+             coalesce((select json_agg(json_build_object('store', f.store, 'listing', f.listing, 'price', f.price, 'inStock', f.in_stock, 'status', f.status, 'url', f.url, 'note', f.note) order by f.price nulls last)
+                       from public.fakes f where f.game_id = g.id), '[]') as fakes
+      from public.games g left join public.bgg b on b.bgg_id = g.bgg_id) x), '[]'),
+    'stores', coalesce((select json_agg(json_build_object('name', name, 'url', url, 'search', search_url) order by sort, name) from public.stores where kind = 'india'), '[]'),
+    'counterfeit', coalesce((select json_agg(json_build_object('name', name, 'url', url, 'search', search_url) order by sort, name) from public.stores where kind = 'counterfeit'), '[]'),
+    'abroadStores', coalesce((select json_agg(json_build_object('name', name, 'url', url, 'search', search_url, 'country', country, 'note', note) order by sort, name) from public.stores where kind = 'abroad'), '[]'),
+    'pricesUpdated', (select coalesce(m.prices_checked, (select max(updated_at) from public.offers)) from public.site_meta m where m.id = 1),
+    'pricesChanged', (select prices_changed from public.site_meta where id = 1),
+    'abroadUpdated', (select abroad_updated from public.site_meta where id = 1),
+    'bggUpdated', (select max(updated_at) from public.bgg),
+    'built', now()
+  );
+$$;
+
+grant execute on function public.catalog() to anon, authenticated;
+grant execute on function public.search_bgg(text) to anon, authenticated;
+grant execute on function public.log_update(bigint, date, numeric, int, text, text) to authenticated;
+revoke execute on function public.log_update(bigint, date, numeric, int, text, text) from public, anon;
+revoke execute on function public.ingest_offers(jsonb) from public, anon, authenticated;
+grant execute on function public.ingest_offers(jsonb) to service_role;
+revoke execute on function public.user_games_log() from public, anon, authenticated;
